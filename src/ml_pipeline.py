@@ -1,0 +1,1002 @@
+"""Shared causal forecasting pipeline for CS topic-share prediction (all 292 topics).
+
+Pipeline structure:
+  1. Configuration & Paths   : horizons, lags, calendar-aligned regimes, CV fold specs
+  2. Panel Construction      : leading-zero trimming, raw lags (y_lag0..2), direct targets
+  3. Causal MASE & CV Folds  : strictly causal in-sample scales & zero-leakage temporal CV
+  4. Simplex & Evaluation    : non-negativity clipping + sum-to-1 normalization, MASE/RMSE/MAPE
+  5. Statistical Testing     : paired Wilcoxon signed-rank tests with Holm-Bonferroni correction
+  6. Visualizations          : Best/Median/Worst diagnostics, Mean MASE bar chart, Wilcoxon heatmap
+
+Supports all three experimental feature tiers:
+  - Tier 1 (`ts_only`)  : strictly raw lagged topic shares
+  - Tier 2 (`pub_vars`) : topic shares + publication-derived covariates
+  - Tier 3 (`ext_vars`) : topic shares + publication + external company covariates
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Callable, Iterable
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+from matplotlib.colors import ListedColormap
+from matplotlib.patches import Patch
+from scipy.stats import rankdata, wilcoxon
+
+
+# =====================================================================
+# 1. Configuration & Paths
+# =====================================================================
+
+TARGET_COL = "share"
+HORIZON = 3
+N_LAGS = 3
+WINDOWS = ("emerging", "established", "full")
+WINDOW_ORDER = pd.CategoricalDtype(categories=list(WINDOWS), ordered=True)
+
+# Model family mapping and color palette for unified benchmark figures
+FAMILY_MAP: dict[str, str] = {
+    "Naive": "Baseline",
+    "AutoETS": "Statistical",
+    "Holt_Damped": "Statistical",
+    "ARIMA": "Statistical",
+    "HuberRidge": "Linear (Huber)",
+    "RandomForest": "Tree (L1)",
+    "XGBoost": "Tree (L1)",
+    "LightGBM": "Tree (L1)",
+    "TiDE": "Neural (Direct)",
+    "TabPFN_v2": "Tabular FM",
+    "Chronos3_Base": "TS FM",
+}
+
+FAMILY_COLORS: dict[str, str] = {
+    "Baseline": "#7f7f7f",
+    "Statistical": "#6baed6",
+    "Linear (Huber)": "#fd8d3c",
+    "Tree (L1)": "#41ab5d",
+    "Neural (Direct)": "#d62728",
+    "Tabular FM": "#9467bd",
+    "TS FM": "#17becf",
+}
+
+# Strictly causal inner temporal backtesting folds inside each regime's training window.
+# Zero calendar-year overlap between training targets (target_year <= vo) and validation targets.
+CV_FOLD_SPECS: dict[str, list[tuple[int, list[int]]]] = {
+    "emerging":    [(2005, [1, 2]), (2006, [1])],
+    "established": [(2010, [1, 2, 3]), (2013, [1, 2, 3])],
+    "full":        [(2016, [1, 2, 3]), (2019, [1, 2, 3])],
+}
+
+
+def find_project_root(start: Path | None = None) -> Path:
+    """Locate the Technology-Forecasting project root containing `publications_data/`."""
+    base = Path.cwd() if start is None else Path(start)
+    candidates = [
+        base,
+        base.parent,
+        base / "Technology-Forecasting",
+        Path(__file__).resolve().parents[1],
+    ]
+    for cand in candidates:
+        if (cand / "publications_data").exists():
+            return cand
+    raise FileNotFoundError("Could not locate 'publications_data' directory.")
+
+
+def get_results_dir(feature_set: str = "ts_only", root: Path | None = None) -> Path:
+    """Return `results/ml_share/<feature_set>/`, creating it if needed."""
+    proj_root = find_project_root() if root is None else Path(root)
+    out = proj_root / "results" / "ml_share" / feature_set
+    out.mkdir(parents=True, exist_ok=True)
+    return out
+
+
+# =====================================================================
+# 2. Panel Construction & Calendar-Aligned Regimes
+# =====================================================================
+
+def build_base_share_panel(
+    data_path: Path | None = None,
+    n_lags: int = N_LAGS,
+    horizon: int = HORIZON,
+    target_col: str = TARGET_COL,
+) -> tuple[pd.DataFrame, list[str]]:
+    """Load all 292 CS topics, trim leading zeros, and build strictly raw lag + direct target columns.
+
+    Future feature tiers (`pub_vars`, `ext_vars`) can merge causal as-of-year-t features onto
+    the returned `panel` by `["topic_key", "year"]` without altering row splits or targets.
+    """
+    if data_path is None:
+        data_path = find_project_root() / "publications_data" / "topic_share_field_2000_2025.parquet"
+
+    df = (
+        pd.read_parquet(data_path)
+        .sort_values(["topic_key", "year"])
+        .reset_index(drop=True)
+    )
+    df["year"] = df["year"].astype(int)
+    df[target_col] = pd.to_numeric(df[target_col], errors="coerce").fillna(0.0).astype(float)
+
+    chunks = []
+    for _, grp in df.groupby("topic_key", sort=True):
+        g = grp.sort_values("year").copy()
+        y_raw = g[target_col].to_numpy(dtype=float)
+        nz = np.flatnonzero(y_raw > 0)
+        if len(nz) == 0:
+            continue
+        g = g.iloc[int(nz[0]):].reset_index(drop=True)
+        y = g[target_col].to_numpy(dtype=float)
+        yrs = g["year"].to_numpy(dtype=int)
+        T = len(y)
+
+        for lag in range(n_lags):
+            g[f"y_lag{lag}"] = y if lag == 0 else np.r_[np.full(lag, np.nan), y[:-lag]]
+
+        g["T_active"] = T
+        g["idx_in_active"] = np.arange(T)
+
+        for h in range(1, horizon + 1):
+            g[f"y_t_plus_{h}"] = np.r_[y[h:], np.full(h, np.nan)]
+            g[f"target_year_{h}"] = np.r_[yrs[h:], np.full(h, np.nan)]
+
+        chunks.append(g)
+
+    panel = pd.concat(chunks, ignore_index=True)
+    panel["em_origin"] = (panel["T_active"] // 3) - 1
+    panel["es_origin"] = ((2 * panel["T_active"]) // 3) - 1
+    raw_lag_cols = [f"y_lag{lag}" for lag in range(n_lags)]
+    return panel, raw_lag_cols
+
+
+def get_regime_configs(panel: pd.DataFrame) -> list[tuple[str, pd.Series, int]]:
+    """Return `(regime_name, test_origin_mask, global_train_cutoff_year)` for all 3 regimes.
+
+    All 292 CS topics are calendar-aligned to exact origin years (2007, 2016, 2022) so every
+    forecast year (2008-2010, 2017-2019, 2023-2025) forms an exact 292-topic probability simplex.
+    """
+    return [
+        ("emerging",    panel["year"] == 2007, 2007),
+        ("established", panel["year"] == 2016, 2016),
+        ("full",        panel["year"] == 2022, 2022),
+    ]
+
+
+def normalize_simplex_array(y_pred: np.ndarray) -> np.ndarray:
+    """Clip negative predictions to 0 and divide by cross-topic sum so shares sum to 1."""
+    yc = np.maximum(0.0, np.asarray(y_pred, dtype=float))
+    total = float(np.sum(yc))
+    return yc / total if total > 0.0 else yc
+
+
+def normalize_simplex_predictions(
+    eval_df: pd.DataFrame,
+    group_cols: tuple[str, ...] = ("feature_set", "window", "model", "ds"),
+) -> pd.DataFrame:
+    """Enforce simplex coherence: clip negative shares to 0, then divide by cross-topic sum.
+
+    Preserves the pre-normalization forecast in `y_pred_raw` and writes the simplex-normalized
+    forecast to `y_pred` (summing to 1.0 across all topics within each forecast year).
+    """
+    ev = eval_df.copy()
+    if "y_pred_raw" not in ev.columns:
+        ev["y_pred_raw"] = ev["y_pred"].astype(float)
+    clipped = np.maximum(0.0, ev["y_pred_raw"].to_numpy(dtype=float))
+    ev["_y_clipped"] = clipped
+    gcols = [c for c in group_cols if c in ev.columns]
+    grp_sum = ev.groupby(gcols, sort=False)["_y_clipped"].transform("sum").to_numpy(dtype=float)
+    ev["y_pred"] = np.where(grp_sum > 0.0, clipped / grp_sum, clipped)
+    return ev.drop(columns="_y_clipped")
+
+
+# =====================================================================
+# 3. Strictly Causal MASE Scaling & Temporal CV Folds
+# =====================================================================
+
+def compute_causal_topic_scales(
+    panel: pd.DataFrame,
+    cutoff_year: int,
+    target_col: str = TARGET_COL,
+) -> dict[str, float]:
+    """Compute each topic's strictly causal in-sample 1-step Naive MAE up to `cutoff_year`.
+
+    s_i(cutoff) = mean(|y_{i, tau} - y_{i, tau - 1}|) over topic i's active years <= cutoff_year.
+    Standard MASE denominator (Hyndman & Koehler, 2006).
+    """
+    sub = panel[panel["year"] <= cutoff_year].sort_values(["topic_key", "year"])
+    scales: dict[str, float] = {}
+    for tk, grp in sub.groupby("topic_key", sort=False):
+        y = grp[target_col].to_numpy(dtype=float)
+        scales[str(tk)] = float(np.mean(np.abs(np.diff(y)))) if len(y) >= 2 else np.nan
+    return scales
+
+
+def compute_test_origin_scales(
+    panel: pd.DataFrame,
+    target_col: str = TARGET_COL,
+) -> dict[tuple[str, str], float]:
+    """Compute exact per-(window, topic_key) MASE denominator strictly up to each topic's test origin."""
+    scales: dict[tuple[str, str], float] = {}
+    for rname, test_mask, _ in get_regime_configs(panel):
+        origins = panel.loc[test_mask, ["topic_key", "year"]].set_index("topic_key")["year"].to_dict()
+        for tk, origin_yr in origins.items():
+            sub = panel[(panel["topic_key"] == tk) & (panel["year"] <= int(origin_yr))].sort_values("year")
+            y = sub[target_col].to_numpy(dtype=float)
+            scales[(rname, str(tk))] = float(np.mean(np.abs(np.diff(y)))) if len(y) >= 2 else np.nan
+    return scales
+
+
+def summarize_panel_regimes(
+    panel: pd.DataFrame,
+    feature_cols: list[str],
+    horizon: int = HORIZON,
+    drop_na_features: bool = True,
+) -> None:
+    """Print topic count, feature count, training sample sizes, and zero-target checks per regime."""
+    print(f"Total CS topics: {panel['topic_key'].nunique()} | Features ({len(feature_cols)}): {feature_cols}")
+    for rname, test_mask, global_cutoff in get_regime_configs(panel):
+        te = panel[test_mask]
+        feat_ok = panel[feature_cols].notna().all(axis=1) if drop_na_features else pd.Series(True, index=panel.index)
+        tr_counts = [
+            int(((panel[f"target_year_{h}"] <= global_cutoff) & feat_ok & panel[f"y_t_plus_{h}"].notna()).sum())
+            for h in range(1, horizon + 1)
+        ]
+        zero_te = sum(int((te[f"y_t_plus_{h}"] == 0).sum()) for h in range(1, horizon + 1))
+        print(
+            f"[{rname.upper():11s}] test_topics={len(te)} | global_train_cutoff={global_cutoff} | "
+            f"train_rows(h=1..{horizon})={tr_counts} | zero_y_true_in_test={zero_te}"
+        )
+
+
+def val_topic_metrics(
+    y_true_arr: np.ndarray,
+    y_pred_arr: np.ndarray,
+    tk_arr: np.ndarray,
+    scale_arr: np.ndarray,
+    normalize_simplex: bool = True,
+) -> dict[str, float]:
+    """Compute per-topic validation MASE (mean/median), MAPE (mean/median), and RMSE (mean).
+
+    When `normalize_simplex=True` (default), clips negative predictions to 0 and rescales each
+    cross-sectional horizon slice across topics to sum to 1 before scoring.
+    """
+    dfv = pd.DataFrame({"tk": tk_arr, "yt": y_true_arr, "yp": y_pred_arr})
+    if normalize_simplex:
+        dfv["_h_slot"] = dfv.groupby("tk", sort=False).cumcount()
+        clipped = np.maximum(0.0, dfv["yp"].to_numpy(dtype=float))
+        dfv["_yc"] = clipped
+        grp_sum = dfv.groupby("_h_slot", sort=False)["_yc"].transform("sum").to_numpy(dtype=float)
+        dfv["yp"] = np.where(grp_sum > 0.0, clipped / grp_sum, clipped)
+        dfv = dfv.drop(columns=["_h_slot", "_yc"])
+
+    dfv["ae"] = np.abs(dfv["yt"] - dfv["yp"])
+    dfv["mase_pt"] = np.where(scale_arr > 0, dfv["ae"] / scale_arr, np.nan)
+    dfv["ape"] = np.where(dfv["yt"] > 0, 100.0 * dfv["ae"] / dfv["yt"], np.nan)
+    dfv["sq"] = (dfv["yt"] - dfv["yp"]) ** 2
+
+    pt = dfv.groupby("tk").agg(
+        mase=("mase_pt", "mean"),
+        mape=("ape", "mean"),
+        mse=("sq", "mean"),
+    )
+    return {
+        "mase_mean": float(pt["mase"].mean()),
+        "mase_median": float(pt["mase"].median()),
+        "mape_median": float(pt["mape"].median()),
+        "mape_mean": float(pt["mape"].mean()),
+        "rmse_mean": float(np.sqrt(pt["mse"]).mean()),
+    }
+
+
+def build_temporal_cv_folds(
+    panel: pd.DataFrame,
+    feature_cols: list[str],
+    drop_na_features: bool = True,
+    fold_specs: dict[str, list[tuple[int, list[int]]]] | None = None,
+) -> dict[str, list[dict[int, dict[str, np.ndarray]]]]:
+    """Precompute strictly causal temporal backtesting CV folds for all regimes.
+
+    For each validation origin `vo` and horizon `h`:
+      - Train rows strictly satisfy `target_year_h <= vo` (zero calendar leakage).
+      - Validation rows are at origin `year == vo` predicting `target_year_h = vo + h`.
+      - Validation MASE denominators (`s_va`) are computed strictly from `year <= vo`.
+    """
+    specs = CV_FOLD_SPECS if fold_specs is None else fold_specs
+    feat_ok = panel[feature_cols].notna().all(axis=1) if drop_na_features else pd.Series(True, index=panel.index)
+    out: dict[str, list[dict[int, dict[str, np.ndarray]]]] = {}
+
+    for rname in WINDOWS:
+        folds = []
+        for vo, horizons in specs[rname]:
+            scale_map = compute_causal_topic_scales(panel, cutoff_year=vo)
+            va_s = panel[(panel["year"] == vo) & feat_ok]
+            X_va = va_s[feature_cols].to_numpy(dtype=float)
+            tk_va = va_s["topic_key"].to_numpy()
+            s_va = np.array([scale_map[str(tk)] for tk in tk_va], dtype=float)
+
+            fold_h = {}
+            for h in horizons:
+                m = (panel[f"target_year_{h}"] <= vo) & feat_ok & panel[f"y_t_plus_{h}"].notna()
+                tr_s = panel[m]
+                fold_h[h] = {
+                    "X_tr": tr_s[feature_cols].to_numpy(dtype=float),
+                    "y_tr": tr_s[f"y_t_plus_{h}"].to_numpy(dtype=float),
+                    "X_va": X_va,
+                    "y_va": va_s[f"y_t_plus_{h}"].to_numpy(dtype=float),
+                    "tk_va": tk_va,
+                    "s_va": s_va,
+                }
+            folds.append(fold_h)
+        out[rname] = folds
+    return out
+
+
+def evaluate_predictions(
+    eval_df: pd.DataFrame,
+    panel: pd.DataFrame | None = None,
+    feature_set: str = "ts_only",
+    test_scales: dict[tuple[str, str], float] | None = None,
+    normalize_simplex: bool = True,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Compute per-topic and summary MASE / RMSE / MAPE tables across regimes and models.
+
+    When `normalize_simplex=True` (default), clips negative forecasts to 0 and normalizes each
+    `(feature_set, window, model, ds)` slice so predicted shares across all 292 topics sum to 1.
+    """
+    ev = eval_df.copy()
+    if "feature_set" not in ev.columns:
+        ev["feature_set"] = feature_set
+    if normalize_simplex:
+        ev = normalize_simplex_predictions(ev)
+    elif "y_pred_raw" not in ev.columns:
+        ev["y_pred_raw"] = ev["y_pred"].astype(float)
+    ev["abs_err"] = np.abs(ev["y_true"] - ev["y_pred"])
+    ev["sq_err"] = (ev["y_true"] - ev["y_pred"]) ** 2
+    ev["ape"] = np.where(ev["y_true"] > 0, 100.0 * ev["abs_err"] / ev["y_true"], np.nan)
+
+    if test_scales is None and panel is not None:
+        test_scales = compute_test_origin_scales(panel)
+
+    if test_scales is not None:
+        ev["scale"] = [test_scales.get((str(w), str(u)), np.nan) for w, u in zip(ev["window"], ev["unique_id"])]
+        ev["mase_pt"] = np.where(ev["scale"] > 0, ev["abs_err"] / ev["scale"], np.nan)
+    elif "mase_pt" not in ev.columns:
+        ev["mase_pt"] = np.nan
+
+    per_topic = (
+        ev.groupby(["feature_set", "window", "model", "unique_id", "topic_name", "subfield"], as_index=False)
+        .agg(
+            mase=("mase_pt", "mean"),
+            mae=("abs_err", "mean"),
+            mse=("sq_err", "mean"),
+            mape=("ape", "mean"),
+        )
+    )
+    per_topic["rmse"] = np.sqrt(per_topic["mse"])
+    per_topic = per_topic.drop(columns="mse")
+
+    summary = (
+        per_topic.groupby(["feature_set", "window", "model"], as_index=False)
+        .agg(
+            n_topics=("unique_id", "count"),
+            mase_mean=("mase", "mean"),
+            mase_median=("mase", "median"),
+            rmse_mean=("rmse", "mean"),
+            rmse_median=("rmse", "median"),
+            mape_mean=("mape", "mean"),
+            mape_median=("mape", "median"),
+        )
+    )
+    summary["window"] = summary["window"].astype(WINDOW_ORDER)
+    summary = summary.sort_values(["window", "mase_mean", "mase_median"]).reset_index(drop=True)
+    return ev, per_topic, summary
+
+
+def compute_naive_baseline(
+    panel: pd.DataFrame,
+    feature_set: str = "ts_only",
+    horizon: int = HORIZON,
+    test_scales: dict[tuple[str, str], float] | None = None,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Compute the persistence (Naive: y_hat_{t+h} = y_t) baseline on all 292 topics across regimes."""
+    rows = []
+    for rname, test_mask, _ in get_regime_configs(panel):
+        test_df = panel[test_mask]
+        y_origin = test_df["y_lag0"].to_numpy(dtype=float)
+        for h in range(1, horizon + 1):
+            y_true = test_df[f"y_t_plus_{h}"].to_numpy(dtype=float)
+            t_years = test_df[f"target_year_{h}"].to_numpy(dtype=int)
+            for tk, tname, sf_name, ds, yt, yn in zip(
+                test_df["topic_key"],
+                test_df["topic_name"],
+                test_df["subfield"],
+                t_years,
+                y_true,
+                y_origin,
+            ):
+                rows.append({
+                    "feature_set": feature_set,
+                    "window": rname,
+                    "model": "Naive",
+                    "unique_id": tk,
+                    "topic_name": tname,
+                    "subfield": sf_name,
+                    "h": h,
+                    "ds": int(ds),
+                    "y_true": float(yt),
+                    "y_pred": float(yn),
+                })
+    return evaluate_predictions(pd.DataFrame(rows), panel=panel, feature_set=feature_set, test_scales=test_scales)
+
+
+def refit_and_evaluate_direct(
+    panel: pd.DataFrame,
+    feature_cols: list[str],
+    model_name: str,
+    fit_predict_fn: Callable[[np.ndarray, np.ndarray, np.ndarray, dict, int], tuple[np.ndarray, np.ndarray]],
+    best_params_by_regime: dict[str, dict],
+    feature_set: str = "ts_only",
+    horizon: int = HORIZON,
+    drop_na_features: bool = True,
+    clip_bounds: tuple[float, float] = (0.0, 1.0),
+    test_scales: dict[tuple[str, str], float] | None = None,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Refit direct multi-horizon models on each regime's full causal training pool and score untouched tests.
+
+    `fit_predict_fn(X_tr, y_tr, X_te, params, h)` must return `(y_hat, feature_importances)`.
+    """
+    rows = []
+    imp_by_regime: dict[str, pd.Series] = {}
+    feat_ok = panel[feature_cols].notna().all(axis=1) if drop_na_features else pd.Series(True, index=panel.index)
+    if test_scales is None:
+        test_scales = compute_test_origin_scales(panel)
+
+    for rname, test_mask, global_cutoff in get_regime_configs(panel):
+        test_df = panel[test_mask].copy()
+        if drop_na_features:
+            assert test_df[feature_cols].notna().all().all(), f"Missing features in {rname} test set!"
+        X_te = test_df[feature_cols].to_numpy(dtype=float)
+        imp_accum = np.zeros(len(feature_cols), dtype=float)
+        params = best_params_by_regime[rname]
+
+        for h in range(1, horizon + 1):
+            tr_mask = (
+                (panel[f"target_year_{h}"] <= global_cutoff)
+                & feat_ok
+                & panel[f"y_t_plus_{h}"].notna()
+            )
+            tr_df = panel[tr_mask]
+            X_tr = tr_df[feature_cols].to_numpy(dtype=float)
+            y_tr = tr_df[f"y_t_plus_{h}"].to_numpy(dtype=float)
+
+            y_hat_raw, feat_imp = fit_predict_fn(X_tr, y_tr, X_te, params, h)
+            y_hat_raw_arr = np.asarray(y_hat_raw, dtype=float)
+            y_hat = np.clip(y_hat_raw_arr, clip_bounds[0], clip_bounds[1])
+            imp_accum += np.asarray(feat_imp, dtype=float) / horizon
+
+            y_true = test_df[f"y_t_plus_{h}"].to_numpy(dtype=float)
+            t_years = test_df[f"target_year_{h}"].to_numpy(dtype=int)
+
+            for tk, tname, sf_name, ds, yt, yhr, yh in zip(
+                test_df["topic_key"],
+                test_df["topic_name"],
+                test_df["subfield"],
+                t_years,
+                y_true,
+                y_hat_raw_arr,
+                y_hat,
+            ):
+                rows.append({
+                    "feature_set": feature_set,
+                    "window": rname,
+                    "model": model_name,
+                    "unique_id": tk,
+                    "topic_name": tname,
+                    "subfield": sf_name,
+                    "h": h,
+                    "ds": int(ds),
+                    "y_true": float(yt),
+                    "y_pred_raw": float(yhr),
+                    "y_pred": float(yh),
+                })
+
+        imp_by_regime[rname] = pd.Series(imp_accum, index=feature_cols)
+
+    eval_df, per_topic, summary_all = evaluate_predictions(
+        pd.DataFrame(rows), panel=panel, feature_set=feature_set, test_scales=test_scales
+    )
+    imp_df = pd.DataFrame(imp_by_regime)
+    imp_df["mean_imp"] = imp_df.mean(axis=1)
+    return eval_df, per_topic, summary_all, imp_df
+
+
+def compute_win_rate_vs_naive(
+    model_per_topic: pd.DataFrame,
+    naive_per_topic: pd.DataFrame,
+    metric: str = "mase",
+) -> dict[str, float]:
+    """Return % of topics per regime where the model strictly beats Naive on `metric`."""
+    merged = model_per_topic[["window", "unique_id", metric]].merge(
+        naive_per_topic[["window", "unique_id", metric]],
+        on=["window", "unique_id"],
+        suffixes=("_m", "_nv"),
+    )
+    out = {}
+    for rname in WINDOWS:
+        sub = merged[merged["window"] == rname]
+        out[rname] = float(100.0 * (sub[f"{metric}_m"] < sub[f"{metric}_nv"]).mean())
+    return out
+
+
+def format_summary_table(df_in: pd.DataFrame) -> pd.DataFrame:
+    """Format MASE (3 decimals), share RMSE (6 decimals), and MAPE (2 decimals) cleanly."""
+    out = df_in.copy()
+    for col in ("mase_mean", "mase_median", "val_mase_mean", "val_mase_median", "rel_mase_mean"):
+        if col in out.columns:
+            out[col] = out[col].map(lambda v: f"{v:.3f}" if pd.notna(v) else "—")
+    for col in ("rmse_mean", "rmse_median", "val_rmse_mean"):
+        if col in out.columns:
+            out[col] = out[col].map(lambda v: f"{v:.6f}" if pd.notna(v) else "—")
+    for col in ("mape_mean", "mape_median", "val_mape_median", "val_mape_mean", "win_rate_pct"):
+        if col in out.columns:
+            out[col] = out[col].map(lambda v: f"{v:.2f}" if pd.notna(v) else "—")
+    return out
+
+
+def build_292_comparison(summaries: Iterable[pd.DataFrame], sort_by: str = "mase_mean") -> pd.DataFrame:
+    """Combine all-292 summary tables sorted by regime and `sort_by` (default: MASE mean)."""
+    base_cols = ["window", "model", "n_topics", "mase_mean", "mase_median", "rmse_mean", "rmse_median", "mape_mean", "mape_median"]
+    frames = [s[[c for c in base_cols if c in s.columns]].copy() for s in summaries]
+    out = pd.concat(frames, ignore_index=True)
+    out["window"] = out["window"].astype(WINDOW_ORDER)
+    return out.sort_values(["window", sort_by, "mase_median"]).reset_index(drop=True)
+
+
+# =====================================================================
+# 6. Diagnostic & Summary Visualizations
+# =====================================================================
+
+def plot_model_diagnostics(
+    eval_df: pd.DataFrame,
+    per_topic_df: pd.DataFrame,
+    naive_eval_df: pd.DataFrame,
+    naive_per_topic_df: pd.DataFrame,
+    panel: pd.DataFrame,
+    model_label: str,
+    save_path: Path,
+    title: str | None = None,
+    rank_by: str = "mase",
+    target_col: str = TARGET_COL,
+) -> Path:
+    """Save a 3x3 Best / Median / Worst actual-vs-predicted diagnostic figure across all 3 regimes."""
+    fig, axes = plt.subplots(len(WINDOWS), 3, figsize=(16, 4.0 * len(WINDOWS)), constrained_layout=True)
+
+    for row_idx, (rname, _, _) in enumerate(get_regime_configs(panel)):
+        sub_m = per_topic_df[per_topic_df["window"] == rname].sort_values(rank_by).reset_index(drop=True)
+        picks = [
+            ("Best", sub_m.iloc[0]),
+            ("Median", sub_m.iloc[len(sub_m) // 2]),
+            ("Worst", sub_m.iloc[-1]),
+        ]
+        for col_idx, (label, info) in enumerate(picks):
+            ax = axes[row_idx, col_idx]
+            uid = info["unique_id"]
+            te_m = eval_df[(eval_df["window"] == rname) & (eval_df["unique_id"] == uid)].sort_values("ds")
+            te_nv = naive_eval_df[(naive_eval_df["window"] == rname) & (naive_eval_df["unique_id"] == uid)].sort_values("ds")
+            origin_yr = int(te_m["ds"].min()) - 1
+            tr = panel[(panel["topic_key"] == uid) & (panel["year"] <= origin_yr)].sort_values("year")
+            nv_row = naive_per_topic_df.loc[
+                (naive_per_topic_df["window"] == rname) & (naive_per_topic_df["unique_id"] == uid)
+            ].iloc[0]
+
+            ax.plot(tr["year"], tr[target_col] * 100.0, "o-", color="#1f77b4", label="Train (actual)")
+            ax.plot(te_m["ds"], te_m["y_true"] * 100.0, "o-", color="#2ca02c", label="Test (actual)")
+            ax.plot(te_m["ds"], te_m["y_pred"] * 100.0, "s-", color="#d62728", label=model_label)
+            ax.plot(te_nv["ds"], te_nv["y_pred"] * 100.0, "^:", color="#7f7f7f", alpha=0.85, label="Naive")
+            ax.axvline(origin_yr + 0.5, color="gray", linestyle=":", alpha=0.8)
+
+            title_name = info["topic_name"] if len(info["topic_name"]) <= 36 else info["topic_name"][:33] + "..."
+            ax.set_title(
+                f"{rname.capitalize()} — {label} ({info['subfield'][:18]})\n{title_name}\n"
+                f"MASE={info['mase']:.2f} (Naive {nv_row['mase']:.2f}) | MAPE={info['mape']:.1f}%",
+                fontsize=8.6,
+            )
+            ax.set_xlabel("Year")
+            ax.set_ylabel("Topic Share (% of CS field)")
+            ax.xaxis.set_major_locator(plt.MaxNLocator(integer=True))
+            ax.grid(alpha=0.3)
+            if row_idx == 0 and col_idx == 0:
+                ax.legend(fontsize=7.8)
+
+    fig.suptitle(
+        title or f"Global {model_label} (L1, All 292 CS Topics) — Best / Median / Worst Diagnostics (by MASE)",
+        fontsize=12.5,
+        fontweight="bold",
+    )
+    save_path = Path(save_path)
+    save_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(save_path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    return save_path
+
+
+# =====================================================================
+# Formal Statistical Testing: Paired Wilcoxon Signed-Rank Test Suite
+# =====================================================================
+
+def _holm_bonferroni(pvals: np.ndarray) -> np.ndarray:
+    """Step-down Holm-Bonferroni adjusted p-values (exact, NaN-safe)."""
+    p = np.asarray(pvals, dtype=float)
+    out = np.full_like(p, np.nan, dtype=float)
+    valid = np.isfinite(p)
+    m = int(valid.sum())
+    if m == 0:
+        return out
+    pv = p[valid]
+    order = np.argsort(pv)
+    adj = np.empty(m, dtype=float)
+    running_max = 0.0
+    for rank, idx in enumerate(order):
+        val = min(1.0, pv[idx] * (m - rank))
+        running_max = max(running_max, val)
+        adj[idx] = running_max
+    out[valid] = adj
+    return out
+
+
+def _sig_stars(p: float) -> str:
+    if not np.isfinite(p):
+        return "—"
+    if p < 0.001:
+        return "***"
+    if p < 0.01:
+        return "**"
+    if p < 0.05:
+        return "*"
+    return "ns"
+
+
+def _paired_wilcoxon_stats(a: np.ndarray, b: np.ndarray) -> dict[str, float]:
+    """Two-sided paired Wilcoxon signed-rank stats for `diff = a - b` (negative => a better than b)."""
+    diff = np.asarray(a, dtype=float) - np.asarray(b, dtype=float)
+    valid = np.isfinite(diff)
+    diff = diff[valid]
+    n = int(len(diff))
+    if n == 0:
+        return {
+            "n_topics": 0,
+            "mean_diff": np.nan,
+            "median_diff": np.nan,
+            "win_rate_pct": np.nan,
+            "wilcoxon_stat": np.nan,
+            "p_raw": np.nan,
+        }
+    nz = diff[diff != 0.0]
+    if len(nz) == 0:
+        stat, pval, r_rb = 0.0, 1.0, 0.0
+    else:
+        res = wilcoxon(nz, alternative="two-sided", method="auto")
+        stat, pval = float(res.statistic), float(res.pvalue)
+        ranks = rankdata(np.abs(nz))
+        w_neg = float(ranks[nz < 0.0].sum())
+        w_pos = float(ranks[nz > 0.0].sum())
+        r_rb = (w_neg - w_pos) / (w_neg + w_pos)  # > 0 => model a has lower error than b
+    return {
+        "n_topics": n,
+        "mean_diff": float(np.mean(diff)),
+        "median_diff": float(np.median(diff)),
+        "win_rate_pct": float(100.0 * np.mean(diff < 0.0)),
+        "rank_biserial": float(r_rb),
+        "wilcoxon_stat": stat,
+        "p_raw": pval,
+    }
+
+
+def wilcoxon_vs_reference(
+    per_topic_df: pd.DataFrame,
+    ref_model: str = "Naive",
+    metric: str = "mase",
+    windows: Iterable[str] = WINDOWS,
+) -> pd.DataFrame:
+    """Paired two-sided Wilcoxon signed-rank test of every model against `ref_model` per regime.
+
+    Negative `median_diff` / `mean_diff` indicates the model achieves LOWER error than `ref_model`.
+    Applies Holm-Bonferroni correction across all candidate models within each regime.
+    """
+    rows = []
+    for w in windows:
+        sub = per_topic_df[per_topic_df["window"] == w]
+        piv = sub.pivot(index="unique_id", columns="model", values=metric)
+        if ref_model not in piv.columns:
+            continue
+        ref_vals = piv[ref_model]
+        ref_mean = float(ref_vals.mean())
+        w_rows = []
+        for m in piv.columns:
+            if m == ref_model:
+                continue
+            pair = piv[[m, ref_model]].dropna()
+            st = _paired_wilcoxon_stats(pair[m].to_numpy(), pair[ref_model].to_numpy())
+            model_mean = float(pair[m].mean())
+            w_rows.append({
+                "window": w,
+                "ref_model": ref_model,
+                "model": m,
+                f"{metric}_mean": model_mean,
+                f"ref_{metric}_mean": ref_mean,
+                **st,
+                "direction": "Better" if st["rank_biserial"] > 0 else ("Worse" if st["rank_biserial"] < 0 else "Tie"),
+            })
+        w_df = pd.DataFrame(w_rows).sort_values(f"{metric}_mean").reset_index(drop=True)
+        w_df["p_holm"] = _holm_bonferroni(w_df["p_raw"].to_numpy())
+        w_df["sig_raw"] = w_df["p_raw"].map(_sig_stars)
+        w_df["sig_holm"] = w_df["p_holm"].map(_sig_stars)
+        rows.append(w_df)
+    if not rows:
+        return pd.DataFrame()
+    out = pd.concat(rows, ignore_index=True)
+    out["window"] = out["window"].astype(WINDOW_ORDER)
+    return out.sort_values(["window", f"{metric}_mean"]).reset_index(drop=True)
+
+
+def wilcoxon_vs_best(
+    per_topic_df: pd.DataFrame,
+    metric: str = "mase",
+    windows: Iterable[str] = WINDOWS,
+) -> pd.DataFrame:
+    """Paired two-sided Wilcoxon signed-rank test of the #1 model (lowest mean) vs all others per regime."""
+    frames = []
+    for w in windows:
+        sub = per_topic_df[per_topic_df["window"] == w]
+        means = sub.groupby("model")[metric].mean().sort_values()
+        best_model = str(means.index[0])
+        frames.append(wilcoxon_vs_reference(sub, ref_model=best_model, metric=metric, windows=[w]))
+    out = pd.concat(frames, ignore_index=True)
+    out["window"] = out["window"].astype(WINDOW_ORDER)
+    return out.sort_values(["window", f"{metric}_mean"]).reset_index(drop=True)
+
+
+def wilcoxon_pairwise_matrix(
+    per_topic_df: pd.DataFrame,
+    metric: str = "mase",
+    windows: Iterable[str] = WINDOWS,
+) -> pd.DataFrame:
+    """All unordered pairwise two-sided Wilcoxon signed-rank tests per regime with Holm-Bonferroni adjustment."""
+    frames = []
+    for w in windows:
+        sub = per_topic_df[per_topic_df["window"] == w]
+        piv = sub.pivot(index="unique_id", columns="model", values=metric)
+        models = piv.mean().sort_values().index.tolist()
+        w_rows = []
+        for i, ma in enumerate(models):
+            for mb in models[i + 1 :]:
+                pair = piv[[ma, mb]].dropna()
+                st = _paired_wilcoxon_stats(pair[ma].to_numpy(), pair[mb].to_numpy())
+                w_rows.append({
+                    "window": w,
+                    "model_a": ma,
+                    "model_b": mb,
+                    "mean_a": float(pair[ma].mean()),
+                    "mean_b": float(pair[mb].mean()),
+                    **st,
+                })
+        w_df = pd.DataFrame(w_rows)
+        w_df["p_holm"] = _holm_bonferroni(w_df["p_raw"].to_numpy())
+        w_df["sig_raw"] = w_df["p_raw"].map(_sig_stars)
+        w_df["sig_holm"] = w_df["p_holm"].map(_sig_stars)
+        frames.append(w_df)
+    out = pd.concat(frames, ignore_index=True)
+    out["window"] = out["window"].astype(WINDOW_ORDER)
+    return out
+
+
+def plot_all_models_mase_comparison(
+    summary_df: pd.DataFrame,
+    wilcox_naive_df: pd.DataFrame,
+    save_path: Path,
+    title: str | None = None,
+) -> Path:
+    """Plot a 3-panel Mean MASE bar chart with Holm-Bonferroni significance stars vs. Naive."""
+    sig_map = {
+        (str(r["window"]), str(r["model"])): (str(r["sig_holm"]), str(r["direction"]))
+        for _, r in wilcox_naive_df.iterrows()
+    }
+    titles = {
+        "emerging": "Emerging (2008–2010, n=292)",
+        "established": "Established (2017–2019, n=292)",
+        "full": "Full (2023–2025, n=292)",
+    }
+
+    df_plot = summary_df.copy()
+    if "family" not in df_plot.columns:
+        df_plot["family"] = df_plot["model"].map(FAMILY_MAP).fillna("Other")
+
+    fig, axes = plt.subplots(1, len(WINDOWS), figsize=(19.5, 6.2), constrained_layout=True)
+
+    for ax, w in zip(axes, WINDOWS):
+        sub = df_plot[df_plot["window"] == w].sort_values("mase_mean", ascending=False).reset_index(drop=True)
+        naive_val = float(sub.loc[sub["model"] == "Naive", "mase_mean"].iloc[0])
+        colors = [FAMILY_COLORS.get(f, "#888888") for f in sub["family"]]
+        y_pos = np.arange(len(sub))
+
+        ax.barh(y_pos, sub["mase_mean"], color=colors, edgecolor="#333333", linewidth=0.55, alpha=0.90, height=0.68, zorder=2)
+        ax.axvline(naive_val, color="#222222", linestyle="--", linewidth=1.25, alpha=0.80, zorder=1)
+
+        xmax = float(sub["mase_mean"].max())
+        pad = xmax * 0.018
+        for idx, row in sub.iterrows():
+            m = str(row["model"])
+            val = float(row["mase_mean"])
+            if m == "Naive":
+                lbl, tcol = f"{val:.3f} (ref)", "#333333"
+            else:
+                star, direction = sig_map.get((w, m), ("ns", "Tie"))
+                if star == "ns":
+                    lbl, tcol = f"{val:.3f}", "#222222"
+                elif direction == "Better":
+                    lbl, tcol = f"{val:.3f} {star}", "#1b7837"
+                else:
+                    lbl, tcol = f"{val:.3f} {star}", "#b2182b"
+
+            # Keep label inside the bar when it would cross the dashed Naive reference line
+            if val < naive_val and (naive_val - val) < xmax * 0.16:
+                ax.text(
+                    val - pad, idx, lbl, va="center", ha="right",
+                    fontsize=8.4, fontweight="bold" if tcol != "#222222" else "normal",
+                    color="white", zorder=4,
+                )
+            else:
+                ax.text(
+                    val + pad, idx, lbl, va="center", ha="left",
+                    fontsize=8.4, fontweight="bold" if tcol != "#222222" else "normal",
+                    color=tcol, zorder=4,
+                )
+
+        ax.set_yticks(y_pos)
+        ax.set_yticklabels(sub["model"], fontsize=9.4)
+        ax.set_xlim(0, xmax * 1.24)
+        ax.set_xlabel("Mean MASE (lower is better)", fontsize=9.8)
+        ax.set_title(titles[w], fontsize=11.4, fontweight="bold", pad=8)
+        ax.grid(axis="x", alpha=0.3, zorder=0)
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+
+    present_fams = [fam for fam in FAMILY_COLORS if fam in set(df_plot["family"])]
+    legend_handles = [
+        Patch(facecolor=FAMILY_COLORS[fam], edgecolor="#333333", alpha=0.90, label=fam)
+        for fam in present_fams
+    ]
+    fig.legend(
+        handles=legend_handles, loc="upper center", bbox_to_anchor=(0.5, 1.055),
+        ncol=len(present_fams), frameon=False, fontsize=9.0,
+    )
+    fig.suptitle(
+        title or (
+            "Tier 1 (ts_only) Simplex-Normalized Benchmark — All 292 CS Topics\n"
+            "(Stars vs. Naive via Paired Wilcoxon Signed-Rank Test, Holm–Bonferroni: "
+            "* p<0.05, ** p<0.01, *** p<0.001; green=better, red=worse)"
+        ),
+        fontsize=12.0, fontweight="bold", y=1.12,
+    )
+    save_path = Path(save_path)
+    save_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(save_path, dpi=180, bbox_inches="tight")
+    plt.close(fig)
+    return save_path
+
+
+def plot_wilcoxon_pairwise_heatmap(
+    per_topic_df: pd.DataFrame,
+    pairwise_df: pd.DataFrame,
+    save_path: Path,
+    metric: str = "mase",
+    title: str | None = None,
+    use_holm: bool = True,
+) -> Path:
+    """Plot a 3-panel pairwise Wilcoxon significance heatmap (row model vs column model).
+
+    Cells are colored by direction & significance level (green = row significantly better than col,
+    red = row significantly worse than col, light gray = not significant after correction), annotated
+    with significance stars (`***`, `**`, `*`).
+    """
+    p_col = "p_holm" if use_holm else "p_raw"
+    # Discrete codes: -3..-1 (row significantly worse), 0 (ns), +1..+3 (row significantly better), 4 (diag)
+    cmap = ListedColormap([
+        "#b2182b",  # -3: worse p < 0.001
+        "#ef8a62",  # -2: worse p < 0.01
+        "#fddbc7",  # -1: worse p < 0.05
+        "#f0f0f0",  #  0: ns
+        "#d9f0d3",  # +1: better p < 0.05
+        "#7fbf7b",  # +2: better p < 0.01
+        "#1b7837",  # +3: better p < 0.001
+        "#ffffff",  # +4: diagonal
+    ])
+
+    fig, axes = plt.subplots(1, 3, figsize=(21.5, 7.2), constrained_layout=True)
+    regime_titles = {
+        "emerging": "Emerging (2008–2010, n=292)",
+        "established": "Established (2017–2019, n=292)",
+        "full": "Full (2023–2025, n=292)",
+    }
+
+    for ax, w in zip(axes, WINDOWS):
+        sub = per_topic_df[per_topic_df["window"] == w]
+        order = sub.groupby("model")[metric].mean().sort_values().index.tolist()
+        m = len(order)
+        idx_map = {name: i for i, name in enumerate(order)}
+        grid = np.zeros((m, m), dtype=int)
+        np.fill_diagonal(grid, 4)
+        labels = [["" for _ in range(m)] for _ in range(m)]
+
+        pw = pairwise_df[pairwise_df["window"] == w]
+        for _, r in pw.iterrows():
+            i, j = idx_map[r["model_a"]], idx_map[r["model_b"]]
+            p = float(r[p_col])
+            r_rb = float(r["rank_biserial"])  # > 0 means a better than b
+            if p < 0.001:
+                lvl, star = 3, "***"
+            elif p < 0.01:
+                lvl, star = 2, "**"
+            elif p < 0.05:
+                lvl, star = 1, "*"
+            else:
+                lvl, star = 0, ""
+
+            sgn = 1 if r_rb > 0 else (-1 if r_rb < 0 else 0)
+            grid[i, j] = sgn * lvl
+            grid[j, i] = -sgn * lvl
+            labels[i][j] = star
+            labels[j][i] = star
+
+        # Map codes [-3..4] -> color indices [0..7]
+        ax.imshow(grid + 3, cmap=cmap, vmin=0, vmax=7, aspect="equal")
+        for i in range(m):
+            for j in range(m):
+                if i == j:
+                    ax.text(j, i, "—", ha="center", va="center", fontsize=7.5, color="#bbbbbb")
+                elif labels[i][j]:
+                    txt_color = "white" if abs(grid[i, j]) == 3 else "#111111"
+                    ax.text(j, i, labels[i][j], ha="center", va="center", fontsize=7.2, fontweight="bold", color=txt_color)
+
+        ax.set_xticks(np.arange(m))
+        ax.set_yticks(np.arange(m))
+        ax.set_xticklabels(order, rotation=55, ha="right", fontsize=8.0)
+        ax.set_yticklabels(order, fontsize=8.2)
+        ax.set_xticks(np.arange(-0.5, m, 1), minor=True)
+        ax.set_yticks(np.arange(-0.5, m, 1), minor=True)
+        ax.grid(which="minor", color="#cccccc", linestyle="-", linewidth=0.4)
+        ax.tick_params(which="minor", bottom=False, left=False)
+        ax.set_title(regime_titles.get(w, w), fontsize=11.0, fontweight="bold", pad=8)
+
+    legend_handles = [
+        Patch(facecolor="#1b7837", edgecolor="#444", label="Row better (p < 0.001, ***)"),
+        Patch(facecolor="#7fbf7b", edgecolor="#444", label="Row better (p < 0.01, **)"),
+        Patch(facecolor="#d9f0d3", edgecolor="#444", label="Row better (p < 0.05, *)"),
+        Patch(facecolor="#f0f0f0", edgecolor="#444", label="Not significant (ns)"),
+        Patch(facecolor="#fddbc7", edgecolor="#444", label="Row worse (p < 0.05, *)"),
+        Patch(facecolor="#ef8a62", edgecolor="#444", label="Row worse (p < 0.01, **)"),
+        Patch(facecolor="#b2182b", edgecolor="#444", label="Row worse (p < 0.001, ***)"),
+    ]
+    fig.legend(
+        handles=legend_handles,
+        loc="upper center",
+        bbox_to_anchor=(0.5, 1.045),
+        ncol=7,
+        frameon=False,
+        fontsize=8.6,
+    )
+    corr_label = "Holm–Bonferroni adjusted" if use_holm else "Unadjusted"
+    fig.suptitle(
+        title or f"Pairwise Paired Wilcoxon Signed-Rank Test on Per-Topic {metric.upper()} ({corr_label}, Models Ordered Best → Worst)",
+        fontsize=12.8,
+        fontweight="bold",
+        y=1.085,
+    )
+    save_path = Path(save_path)
+    save_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(save_path, dpi=180, bbox_inches="tight")
+    plt.close(fig)
+    return save_path
+
