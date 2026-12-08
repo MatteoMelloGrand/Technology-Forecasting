@@ -8,6 +8,7 @@ Implemented model families (7 models, reusable across Tiers 1–3):
   5. TabPFN v2         (`evaluate_tabpfn_cv`, `fit_predict_tabpfn`) — zero-shot tabular FM (median)
   6. Chronos-3 Base    (`run_chronos3_evaluation`) — zero-shot time-series FM (median + cross-learning)
   7. TiDE              (`tune_and_evaluate_tide`, `plot_tide_tuning`) — PyTorch ResBlock + linear skip highway
+  8. Diagnostics       (`compute_cross_model_permutation_importance`) — post-hoc model-agnostic permutation ΔMASE
 
 Standard locked-in protocol:
   - Training objective : Unweighted L1 / MAE (trees & TiDE), Huber + Ridge (linear), predictive median (FMs)
@@ -18,6 +19,7 @@ Standard locked-in protocol:
 from __future__ import annotations
 
 import os
+import time
 from pathlib import Path
 from typing import Sequence
 
@@ -46,6 +48,7 @@ from xgboost import XGBRegressor
 from src.ml_pipeline import (
     CV_FOLD_SPECS,
     WINDOWS,
+    build_temporal_cv_folds,
     compute_causal_topic_scales,
     compute_test_origin_scales,
     evaluate_predictions,
@@ -74,8 +77,9 @@ def tune_random_forest(
     n_est_sorted = sorted(int(n) for n in n_est_grid)
     cv_rows = []
     best_params: dict[str, dict] = {}
+    eval_windows = list(cv_folds.keys())
 
-    for rname in WINDOWS:
+    for rname in eval_windows:
         folds = cv_folds[rname]
         for depth in max_depth_grid:
             for max_f in max_feat_grid:
@@ -129,7 +133,7 @@ def tune_random_forest(
                     cv_rows.append(row)
 
     cv_df = pd.DataFrame(cv_rows)
-    for rname in WINDOWS:
+    for rname in eval_windows:
         top = cv_df[cv_df["window"] == rname].sort_values(["val_mase_mean", "val_mase_median"]).iloc[0]
         mf_raw = top["max_features_raw"]
         if isinstance(mf_raw, (np.integer, int)):
@@ -568,8 +572,9 @@ def tune_huber_ridge(
     """
     cv_rows = []
     best_params: dict[str, dict] = {}
+    eval_windows = list(cv_folds.keys())
 
-    for rname in WINDOWS:
+    for rname in eval_windows:
         folds = cv_folds[rname]
         for eps in epsilon_grid:
             for alpha in alpha_grid:
@@ -603,7 +608,7 @@ def tune_huber_ridge(
                 cv_rows.append(row)
 
     cv_df = pd.DataFrame(cv_rows)
-    for rname in WINDOWS:
+    for rname in eval_windows:
         top = cv_df[cv_df["window"] == rname].sort_values(["val_mase_mean", "val_mase_median"]).iloc[0]
         best_params[rname] = {
             "epsilon": float(top["epsilon"]),
@@ -642,7 +647,7 @@ def extract_huber_raw_coefs(
     """Return learned raw-unit linear weights & intercept per (regime, h) for interpretability."""
     rows = []
     feat_ok = panel[feature_cols].notna().all(axis=1)
-    for rname, _, global_cutoff in get_regime_configs(panel):
+    for rname, _, global_cutoff in get_regime_configs(panel, windows=list(best_params_by_regime.keys())):
         fit_params = dict(best_params_by_regime[rname])
         target_scale = float(fit_params.pop("_target_scale", 1000.0))
         for h in range(1, horizon + 1):
@@ -657,7 +662,7 @@ def extract_huber_raw_coefs(
             row = {"window": rname, "h": h, "intercept": float(raw_b)}
             for col_name, w_val in zip(feature_cols, raw_w):
                 row[col_name] = float(w_val)
-            row["sum_lag_w"] = float(np.sum(raw_w))
+            row["sum_lag_w"] = float(sum(w for c, w in zip(feature_cols, raw_w) if c.startswith("y_lag")))
             rows.append(row)
     return pd.DataFrame(rows)
 
@@ -734,8 +739,9 @@ def evaluate_tabpfn_cv(
     params = {"n_estimators": n_estimators, "output_type": output_type, "device": dev}
     cv_rows = []
     best_params: dict[str, dict] = {}
+    eval_windows = list(cv_folds.keys())
 
-    for rname in WINDOWS:
+    for rname in eval_windows:
         fold_scores = []
         for fold_h in cv_folds[rname]:
             y_trues, y_preds, tks, scales = [], [], [], []
@@ -823,10 +829,12 @@ def _chronos3_predict_batch(
     prediction_length: int,
     covariate_cols: list[str] | None = None,
     cross_learning: bool = True,
+    batch_size: int | None = None,
 ) -> pd.DataFrame:
     """Run Chronos-3 `predict_df` on a strictly causal context slice, returning median (`0.5`) predictions."""
     cols = ["topic_key", "ts", "share"] + (list(covariate_cols) if covariate_cols else [])
     df_in = ctx_df[cols].copy()
+    eff_batch_size = batch_size if batch_size is not None else max(292, df_in["topic_key"].nunique())
     pred_df = pipe.predict_df(
         df_in,
         id_column="topic_key",
@@ -835,7 +843,7 @@ def _chronos3_predict_batch(
         prediction_length=prediction_length,
         quantile_levels=[0.5],
         cross_learning=cross_learning,
-        batch_size=max(292, df_in["topic_key"].nunique()),
+        batch_size=eff_batch_size,
     )
     pred_df = pred_df.sort_values(["topic_key", "ts"]).copy()
     pred_df["h"] = pred_df.groupby("topic_key").cumcount() + 1
@@ -849,6 +857,7 @@ def run_chronos3_evaluation(
     model_name: str = "Chronos3_Base",
     covariate_cols: list[str] | None = None,
     cross_learning: bool = True,
+    batch_size: int | None = None,
     feature_set: str = "ts_only",
     horizon: int = 3,
     test_scales: dict[tuple[str, str], float] | None = None,
@@ -875,7 +884,8 @@ def run_chronos3_evaluation(
             va_topics = panel[(panel["year"] == vo) & panel[f"y_t_plus_{max_h}"].notna()]["topic_key"].unique()
             ctx = work[(work["topic_key"].isin(va_topics)) & (work["year"] <= vo)]
             preds = _chronos3_predict_batch(
-                pipe, ctx, prediction_length=max_h, covariate_cols=covariate_cols, cross_learning=cross_learning
+                pipe, ctx, prediction_length=max_h, covariate_cols=covariate_cols,
+                cross_learning=cross_learning, batch_size=batch_size,
             )
             preds = preds[preds["h"].isin(horizons)]
             va_rows = panel[(panel["year"] == vo) & (panel["topic_key"].isin(va_topics))]
@@ -918,6 +928,7 @@ def run_chronos3_evaluation(
                 prediction_length=horizon,
                 covariate_cols=covariate_cols,
                 cross_learning=(cross_learning and len(batch_tks) > 1),
+                batch_size=batch_size,
             )
             p_map = preds.set_index(["topic_key", "h"])["y_pred"].to_dict()
             for _, r in grp_te.iterrows():
@@ -1179,18 +1190,20 @@ def tune_and_evaluate_tide(
     horizon: int = 3,
     target_scale: float = 1000.0,
     test_scales: dict[tuple[str, str], float] | None = None,
+    windows: Sequence[str] = WINDOWS,
 ) -> tuple[pd.DataFrame, dict[str, dict], pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """Tune TiDE via strictly causal temporal CV (Mean MASE), then refit a multi-seed ensemble on test."""
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     n_lags = sum(1 for c in feature_cols if c.startswith("y_lag"))
     lag_cols = [f"y_lag{k}" for k in range(n_lags)]
     feat_ok = panel[feature_cols].notna().all(axis=1)
+    eval_windows = list(windows)
     if test_scales is None:
         test_scales = compute_test_origin_scales(panel)
 
     # Precompute strictly causal joint CV folds for TiDE
     tide_folds = {}
-    for rname in WINDOWS:
+    for rname in eval_windows:
         folds = []
         for vo, horizons in CV_FOLD_SPECS[rname]:
             scale_map = compute_causal_topic_scales(panel, cutoff_year=vo)
@@ -1209,7 +1222,7 @@ def tune_and_evaluate_tide(
     cv_rows = []
     best_params: dict[str, dict] = {}
 
-    for rname in WINDOWS:
+    for rname in eval_windows:
         folds = tide_folds[rname]
         for hdim in hidden_grid:
             for drop in dropout_grid:
@@ -1250,7 +1263,7 @@ def tune_and_evaluate_tide(
                             cv_rows.append(row)
 
     cv_df = pd.DataFrame(cv_rows)
-    for rname in WINDOWS:
+    for rname in eval_windows:
         top = cv_df[cv_df["window"] == rname].sort_values(["val_mase_mean", "val_mase_median"]).iloc[0]
         best_params[rname] = {
             "hidden_dim": int(top["hidden_dim"]),
@@ -1262,7 +1275,7 @@ def tune_and_evaluate_tide(
 
     # 2) Refit multi-seed TiDE ensemble on each regime's full causal training pool and score untouched test
     eval_rows = []
-    for rname, test_mask, global_cutoff in get_regime_configs(panel):
+    for rname, test_mask, global_cutoff in get_regime_configs(panel, windows=eval_windows):
         bp = best_params[rname]
         X_tr, L_tr, Y_tr, M_tr = _build_joint_tide_tensors(panel, feature_cols, global_cutoff, horizon=horizon, target_scale=target_scale)
         test_df = panel[test_mask].copy()
@@ -1358,3 +1371,244 @@ def plot_tide_tuning(
     fig.savefig(save_path, dpi=150, bbox_inches="tight")
     plt.close(fig)
     return save_path
+
+
+# =============================================================================
+# 8. Post-Hoc Cross-Model Permutation Importance (Simplex-Normalized Δ MASE)
+# =============================================================================
+def compute_cross_model_permutation_importance(
+    panel: pd.DataFrame,
+    feature_cols: list[str],
+    cache_csv: Path,
+    windows: Sequence[str] = ("established", "full"),
+    horizon: int = 3,
+    n_repeats_fast: int = 10,
+    n_repeats_tabpfn: int = 5,
+    rf_max_feat_grid: Sequence[float] = (0.25, 0.5, 0.75, 1.0),
+    feature_set: str = "pub_all",
+    load_if_exists: bool = True,
+    device: str | None = None,
+) -> pd.DataFrame:
+    """Compute post-hoc permutation importance (`Δ Mean/Median MASE`) for all 4 Tier 2 models.
+
+    Evaluates every non-lag covariate in `feature_cols` across `HuberRidge`, `RandomForest`,
+    `TiDE`, and `TabPFN_v2` with per-model CSV checkpointing. `TabPFN_v2` runs strictly at
+    single-regime batch size (292 rows per `predict()` call) to avoid GPU VRAM spikes.
+    """
+    cache_csv = Path(cache_csv)
+    target_models = {"HuberRidge", "RandomForest", "TiDE", "TabPFN_v2"}
+    if load_if_exists and cache_csv.exists():
+        cached = pd.read_csv(cache_csv)
+        if target_models.issubset(set(cached["model"].unique())):
+            return cached[~cached["feature"].str.startswith("y_lag")].reset_index(drop=True)
+
+    dev = device or ("cuda" if torch.cuda.is_available() else "cpu")
+    eval_windows = tuple(windows)
+    n_lags = sum(1 for c in feature_cols if c.startswith("y_lag"))
+    lag_cols = [f"y_lag{k}" for k in range(n_lags)]
+    cov_indices = [(j, c) for j, c in enumerate(feature_cols) if not c.startswith("y_lag")]
+    feat_ok = panel[feature_cols].notna().all(axis=1)
+    test_scales = compute_test_origin_scales(panel)
+    cv_folds = build_temporal_cv_folds(panel, feature_cols, windows=eval_windows)
+
+    rows: list[dict] = []
+    done_models: set[str] = set()
+    if cache_csv.exists():
+        prev = pd.read_csv(cache_csv)
+        rows = prev.to_dict("records")
+        done_models = set(prev["model"].unique())
+
+    def _save_ckpt() -> None:
+        cache_csv.parent.mkdir(parents=True, exist_ok=True)
+        pd.DataFrame(rows).to_csv(cache_csv, index=False)
+
+    def _append_rows(model_name: str, rname: str, base_m: dict, d_mean: np.ndarray, d_med: np.ndarray) -> None:
+        for idx_k, (_, col) in enumerate(cov_indices):
+            rows.append({
+                "model": model_name,
+                "window": rname,
+                "feature": col,
+                "base_mase_mean": base_m["mase_mean"],
+                "base_mase_median": base_m["mase_median"],
+                "perm_mase_mean": float(d_mean[idx_k].mean()),
+                "perm_mase_std": float(d_mean[idx_k].std()),
+                "perm_mase_median": float(d_med[idx_k].mean()),
+            })
+
+    # 1. HuberRidge
+    if "HuberRidge" not in done_models:
+        _, h_bp = tune_huber_ridge(cv_folds, max_iter=1000, feature_set=feature_set)
+        for rname, test_mask, global_cutoff in get_regime_configs(panel, windows=eval_windows):
+            te = panel[test_mask].copy()
+            X_te = te[feature_cols].to_numpy(dtype=float)
+            tk_te = te["topic_key"].to_numpy()
+            s_te = np.array([test_scales[(rname, str(tk))] for tk in tk_te], dtype=float)
+            yt_all = np.concatenate([te[f"y_t_plus_{h}"].to_numpy(dtype=float) for h in range(1, horizon + 1)])
+            tk_all, s_all = np.concatenate([tk_te] * horizon), np.concatenate([s_te] * horizon)
+
+            p = dict(h_bp[rname])
+            tscale = float(p.pop("_target_scale", 1000.0))
+            pipes = {}
+            for h in range(1, horizon + 1):
+                tr = panel[(panel[f"target_year_{h}"] <= global_cutoff) & feat_ok & panel[f"y_t_plus_{h}"].notna()]
+                pipe = _build_huber_pipe(**p)
+                pipe.fit(tr[feature_cols].to_numpy(dtype=float), tr[f"y_t_plus_{h}"].to_numpy(dtype=float) * tscale)
+                pipes[h] = pipe
+
+            y_base = np.concatenate([np.clip(pipes[h].predict(X_te) / tscale, 0.0, 1.0) for h in range(1, horizon + 1)])
+            base_m = val_topic_metrics(yt_all, y_base, tk_all, s_all, normalize_simplex=True)
+            rng = np.random.default_rng(12345)
+            d_mean = np.zeros((len(cov_indices), n_repeats_fast))
+            d_med = np.zeros((len(cov_indices), n_repeats_fast))
+            for idx_k, (j, _) in enumerate(cov_indices):
+                for rep in range(n_repeats_fast):
+                    Xp = X_te.copy()
+                    Xp[:, j] = rng.permutation(Xp[:, j])
+                    yp = np.concatenate([np.clip(pipes[h].predict(Xp) / tscale, 0.0, 1.0) for h in range(1, horizon + 1)])
+                    pm = val_topic_metrics(yt_all, yp, tk_all, s_all, normalize_simplex=True)
+                    d_mean[idx_k, rep] = pm["mase_mean"] - base_m["mase_mean"]
+                    d_med[idx_k, rep] = pm["mase_median"] - base_m["mase_median"]
+            _append_rows("HuberRidge", rname, base_m, d_mean, d_med)
+        _save_ckpt()
+
+    # 2. RandomForest
+    if "RandomForest" not in done_models:
+        _, r_bp = tune_random_forest(cv_folds, max_feat_grid=rf_max_feat_grid, feature_set=feature_set)
+        for rname, test_mask, global_cutoff in get_regime_configs(panel, windows=eval_windows):
+            te = panel[test_mask].copy()
+            X_te = te[feature_cols].to_numpy(dtype=float)
+            tk_te = te["topic_key"].to_numpy()
+            s_te = np.array([test_scales[(rname, str(tk))] for tk in tk_te], dtype=float)
+            yt_all = np.concatenate([te[f"y_t_plus_{h}"].to_numpy(dtype=float) for h in range(1, horizon + 1)])
+            tk_all, s_all = np.concatenate([tk_te] * horizon), np.concatenate([s_te] * horizon)
+
+            rfs = {}
+            for h in range(1, horizon + 1):
+                tr = panel[(panel[f"target_year_{h}"] <= global_cutoff) & feat_ok & panel[f"y_t_plus_{h}"].notna()]
+                rf = RandomForestRegressor(**r_bp[rname], random_state=42 + h, n_jobs=-1)
+                rf.fit(tr[feature_cols].to_numpy(dtype=float), tr[f"y_t_plus_{h}"].to_numpy(dtype=float))
+                rfs[h] = rf
+
+            y_base = np.concatenate([np.clip(rfs[h].predict(X_te), 0.0, 1.0) for h in range(1, horizon + 1)])
+            base_m = val_topic_metrics(yt_all, y_base, tk_all, s_all, normalize_simplex=True)
+            rng = np.random.default_rng(12345)
+            d_mean = np.zeros((len(cov_indices), n_repeats_fast))
+            d_med = np.zeros((len(cov_indices), n_repeats_fast))
+            for idx_k, (j, _) in enumerate(cov_indices):
+                for rep in range(n_repeats_fast):
+                    Xp = X_te.copy()
+                    Xp[:, j] = rng.permutation(Xp[:, j])
+                    yp = np.concatenate([np.clip(rfs[h].predict(Xp), 0.0, 1.0) for h in range(1, horizon + 1)])
+                    pm = val_topic_metrics(yt_all, yp, tk_all, s_all, normalize_simplex=True)
+                    d_mean[idx_k, rep] = pm["mase_mean"] - base_m["mase_mean"]
+                    d_med[idx_k, rep] = pm["mase_median"] - base_m["mase_median"]
+            _append_rows("RandomForest", rname, base_m, d_mean, d_med)
+        _save_ckpt()
+
+    # 3. TiDE
+    if "TiDE" not in done_models:
+        _, t_bp, _, _, _ = tune_and_evaluate_tide(
+            panel, feature_cols, feature_set=feature_set, horizon=horizon,
+            test_scales=test_scales, windows=eval_windows,
+        )
+        for rname, test_mask, global_cutoff in get_regime_configs(panel, windows=eval_windows):
+            bp = t_bp[rname]
+            X_tr, L_tr, Y_tr, M_tr = _build_joint_tide_tensors(panel, feature_cols, global_cutoff, horizon=horizon, target_scale=1000.0)
+            te = panel[test_mask].copy()
+            X_te = te[feature_cols].to_numpy(dtype=np.float32)
+            L_te = te[lag_cols].to_numpy(dtype=np.float32) * 1000.0
+            n_te = len(X_te)
+            tk_te = te["topic_key"].to_numpy()
+            s_te = np.array([test_scales[(rname, str(tk))] for tk in tk_te], dtype=float)
+            yt_all = np.concatenate([te[f"y_t_plus_{h}"].to_numpy(dtype=float) for h in range(1, horizon + 1)])
+            tk_all, s_all = np.concatenate([tk_te] * horizon), np.concatenate([s_te] * horizon)
+
+            rng = np.random.default_rng(12345)
+            X_list = [X_te]
+            for j, _ in cov_indices:
+                for _ in range(n_repeats_fast):
+                    Xp = X_te.copy()
+                    Xp[:, j] = rng.permutation(Xp[:, j])
+                    X_list.append(Xp)
+            X_big = np.vstack(X_list)
+            L_big = np.tile(L_te, (len(X_list), 1))
+
+            seed_outs = [
+                _train_tide_single(
+                    X_tr, L_tr, Y_tr, M_tr, X_big, L_big,
+                    hidden_dim=bp["hidden_dim"], dropout=bp["dropout"], lr=bp["lr"],
+                    weight_decay=bp["weight_decay"], epoch_checkpoints=[bp["epochs"]],
+                    seed=100 + s_idx, target_scale=1000.0, device=dev,
+                )[bp["epochs"]]
+                for s_idx in range(3)
+            ]
+            ens_big = np.clip(np.median(np.stack(seed_outs, axis=0), axis=0), 0.0, 1.0)
+            y_base = np.concatenate([ens_big[:n_te, h] for h in range(horizon)])
+            base_m = val_topic_metrics(yt_all, y_base, tk_all, s_all, normalize_simplex=True)
+
+            d_mean = np.zeros((len(cov_indices), n_repeats_fast))
+            d_med = np.zeros((len(cov_indices), n_repeats_fast))
+            slot = 1
+            for idx_k in range(len(cov_indices)):
+                for rep in range(n_repeats_fast):
+                    a, b = slot * n_te, (slot + 1) * n_te
+                    yp = np.concatenate([ens_big[a:b, h] for h in range(horizon)])
+                    pm = val_topic_metrics(yt_all, yp, tk_all, s_all, normalize_simplex=True)
+                    d_mean[idx_k, rep] = pm["mase_mean"] - base_m["mase_mean"]
+                    d_med[idx_k, rep] = pm["mase_median"] - base_m["mase_median"]
+                    slot += 1
+            _append_rows("TiDE", rname, base_m, d_mean, d_med)
+        _save_ckpt()
+
+    # 4. TabPFN_v2 (strictly 292 rows per predict() call to prevent GPU VRAM/power spikes)
+    if "TabPFN_v2" not in done_models:
+        tab_params = {"n_estimators": 8, "output_type": "median", "device": dev}
+        for rname, test_mask, global_cutoff in get_regime_configs(panel, windows=eval_windows):
+            te = panel[test_mask].copy()
+            X_te = te[feature_cols].to_numpy(dtype=float)
+            tk_te = te["topic_key"].to_numpy()
+            s_te = np.array([test_scales[(rname, str(tk))] for tk in tk_te], dtype=float)
+            yt_all = np.concatenate([te[f"y_t_plus_{h}"].to_numpy(dtype=float) for h in range(1, horizon + 1)])
+            tk_all, s_all = np.concatenate([tk_te] * horizon), np.concatenate([s_te] * horizon)
+
+            rng = np.random.default_rng(12345)
+            perm_mats = [
+                [
+                    np.column_stack([rng.permutation(X_te[:, k]) if k == j else X_te[:, k] for k in range(X_te.shape[1])])
+                    for _ in range(n_repeats_tabpfn)
+                ]
+                for j, _ in cov_indices
+            ]
+            base_h = {}
+            perm_h = {h: [[None] * n_repeats_tabpfn for _ in range(len(cov_indices))] for h in range(1, horizon + 1)}
+            for h in range(1, horizon + 1):
+                tr = panel[(panel[f"target_year_{h}"] <= global_cutoff) & feat_ok & panel[f"y_t_plus_{h}"].notna()]
+                reg = _make_tabpfn_regressor(tab_params, h)
+                reg.fit(tr[feature_cols].to_numpy(dtype=float), tr[f"y_t_plus_{h}"].to_numpy(dtype=float))
+                base_h[h] = np.clip(np.asarray(reg.predict(X_te, output_type="median"), dtype=float), 0.0, 1.0)
+                for idx_k in range(len(cov_indices)):
+                    for rep in range(n_repeats_tabpfn):
+                        yh = np.asarray(reg.predict(perm_mats[idx_k][rep], output_type="median"), dtype=float)
+                        perm_h[h][idx_k][rep] = np.clip(yh, 0.0, 1.0)
+                        time.sleep(0.05)
+                    if dev == "cuda":
+                        torch.cuda.empty_cache()
+                del reg
+                if dev == "cuda":
+                    torch.cuda.empty_cache()
+
+            y_base = np.concatenate([base_h[h] for h in range(1, horizon + 1)])
+            base_m = val_topic_metrics(yt_all, y_base, tk_all, s_all, normalize_simplex=True)
+            d_mean = np.zeros((len(cov_indices), n_repeats_tabpfn))
+            d_med = np.zeros((len(cov_indices), n_repeats_tabpfn))
+            for idx_k in range(len(cov_indices)):
+                for rep in range(n_repeats_tabpfn):
+                    yp = np.concatenate([perm_h[h][idx_k][rep] for h in range(1, horizon + 1)])
+                    pm = val_topic_metrics(yt_all, yp, tk_all, s_all, normalize_simplex=True)
+                    d_mean[idx_k, rep] = pm["mase_mean"] - base_m["mase_mean"]
+                    d_med[idx_k, rep] = pm["mase_median"] - base_m["mase_median"]
+            _append_rows("TabPFN_v2", rname, base_m, d_mean, d_med)
+        _save_ckpt()
+
+    out = pd.read_csv(cache_csv)
+    return out[~out["feature"].str.startswith("y_lag")].reset_index(drop=True)

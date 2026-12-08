@@ -6,11 +6,11 @@ Pipeline structure:
   3. Causal MASE & CV Folds  : strictly causal in-sample scales & zero-leakage temporal CV
   4. Simplex & Evaluation    : non-negativity clipping + sum-to-1 normalization, MASE/RMSE/MAPE
   5. Statistical Testing     : paired Wilcoxon signed-rank tests with Holm-Bonferroni correction
-  6. Visualizations          : Best/Median/Worst diagnostics, Mean MASE bar chart, Wilcoxon heatmap
+  6. Visualizations          : diagnostics, Mean MASE charts, Wilcoxon heatmaps, Tier 2 & permutation plots
 
 Supports all three experimental feature tiers:
   - Tier 1 (`ts_only`)  : strictly raw lagged topic shares
-  - Tier 2 (`pub_vars`) : topic shares + publication-derived covariates
+  - Tier 2 (`pub_mix`, `pub_growth3`, `pub_bigplayer`, `pub_all`) : topic shares + publication covariates
   - Tier 3 (`ext_vars`) : topic shares + publication + external company covariates
 """
 
@@ -36,6 +36,21 @@ HORIZON = 3
 N_LAGS = 3
 WINDOWS = ("emerging", "established", "full")
 WINDOW_ORDER = pd.CategoricalDtype(categories=list(WINDOWS), ordered=True)
+
+# Tier 2 publication-derived feature groups (strictly from publication_features.ipynb)
+PUB_MIX_COLS: list[str] = [
+    "article_rel",
+    "conference_rel",
+    "preprint_rel",
+    "book_rel",
+    "dissertation_rel",
+    "other_rel",
+    "review_per_research",
+]
+PUB_EXTRA_COLS: list[str] = [
+    "growth3_soft",
+    "bigplayer_rel",
+]
 
 # Model family mapping and color palette for unified benchmark figures
 FAMILY_MAP: dict[str, str] = {
@@ -151,17 +166,54 @@ def build_base_share_panel(
     return panel, raw_lag_cols
 
 
-def get_regime_configs(panel: pd.DataFrame) -> list[tuple[str, pd.Series, int]]:
-    """Return `(regime_name, test_origin_mask, global_train_cutoff_year)` for all 3 regimes.
+def attach_publication_features(
+    panel: pd.DataFrame,
+    pub_cols: Iterable[str],
+    delta_cols: Iterable[str] = (),
+    pub_path: Path | None = None,
+) -> tuple[pd.DataFrame, list[str]]:
+    """Merge strictly causal publication features (and optional 1-year diffs `d1_*`) onto `panel`.
+
+    1-year differences are computed on the complete annual (2000–2025) feature grid *before*
+    merging onto `panel` so every difference is an exact calendar-year delta `x_t - x_{t-1}`.
+    """
+    if pub_path is None:
+        pub_path = find_project_root() / "publications_data" / "features_from_publications_2000_2025.parquet"
+    cols = list(pub_cols)
+    d_src = list(delta_cols)
+    read_cols = list(dict.fromkeys(cols + d_src))
+    feat = pd.read_parquet(pub_path, columns=["topic_key", "year"] + read_cols)
+    feat["year"] = feat["year"].astype(int)
+    feat = feat.sort_values(["topic_key", "year"]).reset_index(drop=True)
+
+    d_names: list[str] = []
+    for c in d_src:
+        dc = f"d1_{c}"
+        feat[dc] = feat.groupby("topic_key", sort=False)[c].diff(1)
+        d_names.append(dc)
+
+    out_cols = cols + d_names
+    drop_existing = [c for c in out_cols if c in panel.columns]
+    base = panel.drop(columns=drop_existing) if drop_existing else panel
+    merged = base.merge(feat[["topic_key", "year"] + out_cols], on=["topic_key", "year"], how="left", validate="one_to_one")
+    return merged, out_cols
+
+
+def get_regime_configs(
+    panel: pd.DataFrame,
+    windows: Iterable[str] = WINDOWS,
+) -> list[tuple[str, pd.Series, int]]:
+    """Return `(regime_name, test_origin_mask, global_train_cutoff_year)` for the requested regimes.
 
     All 292 CS topics are calendar-aligned to exact origin years (2007, 2016, 2022) so every
     forecast year (2008-2010, 2017-2019, 2023-2025) forms an exact 292-topic probability simplex.
     """
-    return [
-        ("emerging",    panel["year"] == 2007, 2007),
-        ("established", panel["year"] == 2016, 2016),
-        ("full",        panel["year"] == 2022, 2022),
-    ]
+    all_cfgs = {
+        "emerging":    ("emerging",    panel["year"] == 2007, 2007),
+        "established": ("established", panel["year"] == 2016, 2016),
+        "full":        ("full",        panel["year"] == 2022, 2022),
+    }
+    return [all_cfgs[w] for w in windows]
 
 
 def normalize_simplex_array(y_pred: np.ndarray) -> np.ndarray:
@@ -233,10 +285,11 @@ def summarize_panel_regimes(
     feature_cols: list[str],
     horizon: int = HORIZON,
     drop_na_features: bool = True,
+    windows: Iterable[str] = WINDOWS,
 ) -> None:
     """Print topic count, feature count, training sample sizes, and zero-target checks per regime."""
     print(f"Total CS topics: {panel['topic_key'].nunique()} | Features ({len(feature_cols)}): {feature_cols}")
-    for rname, test_mask, global_cutoff in get_regime_configs(panel):
+    for rname, test_mask, global_cutoff in get_regime_configs(panel, windows=windows):
         te = panel[test_mask]
         feat_ok = panel[feature_cols].notna().all(axis=1) if drop_na_features else pd.Series(True, index=panel.index)
         tr_counts = [
@@ -295,8 +348,9 @@ def build_temporal_cv_folds(
     feature_cols: list[str],
     drop_na_features: bool = True,
     fold_specs: dict[str, list[tuple[int, list[int]]]] | None = None,
+    windows: Iterable[str] = WINDOWS,
 ) -> dict[str, list[dict[int, dict[str, np.ndarray]]]]:
-    """Precompute strictly causal temporal backtesting CV folds for all regimes.
+    """Precompute strictly causal temporal backtesting CV folds for the requested regimes.
 
     For each validation origin `vo` and horizon `h`:
       - Train rows strictly satisfy `target_year_h <= vo` (zero calendar leakage).
@@ -307,7 +361,7 @@ def build_temporal_cv_folds(
     feat_ok = panel[feature_cols].notna().all(axis=1) if drop_na_features else pd.Series(True, index=panel.index)
     out: dict[str, list[dict[int, dict[str, np.ndarray]]]] = {}
 
-    for rname in WINDOWS:
+    for rname in windows:
         folds = []
         for vo, horizons in specs[rname]:
             scale_map = compute_causal_topic_scales(panel, cutoff_year=vo)
@@ -442,6 +496,7 @@ def refit_and_evaluate_direct(
     drop_na_features: bool = True,
     clip_bounds: tuple[float, float] = (0.0, 1.0),
     test_scales: dict[tuple[str, str], float] | None = None,
+    windows: Iterable[str] | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """Refit direct multi-horizon models on each regime's full causal training pool and score untouched tests.
 
@@ -452,8 +507,9 @@ def refit_and_evaluate_direct(
     feat_ok = panel[feature_cols].notna().all(axis=1) if drop_na_features else pd.Series(True, index=panel.index)
     if test_scales is None:
         test_scales = compute_test_origin_scales(panel)
+    eval_windows = list(best_params_by_regime.keys()) if windows is None else list(windows)
 
-    for rname, test_mask, global_cutoff in get_regime_configs(panel):
+    for rname, test_mask, global_cutoff in get_regime_configs(panel, windows=eval_windows):
         test_df = panel[test_mask].copy()
         if drop_na_features:
             assert test_df[feature_cols].notna().all().all(), f"Missing features in {rname} test set!"
@@ -516,6 +572,7 @@ def compute_win_rate_vs_naive(
     model_per_topic: pd.DataFrame,
     naive_per_topic: pd.DataFrame,
     metric: str = "mase",
+    windows: Iterable[str] | None = None,
 ) -> dict[str, float]:
     """Return % of topics per regime where the model strictly beats Naive on `metric`."""
     merged = model_per_topic[["window", "unique_id", metric]].merge(
@@ -523,8 +580,9 @@ def compute_win_rate_vs_naive(
         on=["window", "unique_id"],
         suffixes=("_m", "_nv"),
     )
+    use_windows = [w for w in WINDOWS if w in set(merged["window"])] if windows is None else list(windows)
     out = {}
-    for rname in WINDOWS:
+    for rname in use_windows:
         sub = merged[merged["window"] == rname]
         out[rname] = float(100.0 * (sub[f"{metric}_m"] < sub[f"{metric}_nv"]).mean())
     return out
@@ -646,7 +704,7 @@ def _holm_bonferroni(pvals: np.ndarray) -> np.ndarray:
     return out
 
 
-def _sig_stars(p: float) -> str:
+def _sig_stars(p: float, alpha: float = 0.05) -> str:
     if not np.isfinite(p):
         return "—"
     if p < 0.001:
@@ -655,6 +713,8 @@ def _sig_stars(p: float) -> str:
         return "**"
     if p < 0.05:
         return "*"
+    if alpha >= 0.10 and p < 0.10:
+        return "†"
     return "ns"
 
 
@@ -699,6 +759,7 @@ def wilcoxon_vs_reference(
     ref_model: str = "Naive",
     metric: str = "mase",
     windows: Iterable[str] = WINDOWS,
+    alpha: float = 0.05,
 ) -> pd.DataFrame:
     """Paired two-sided Wilcoxon signed-rank test of every model against `ref_model` per regime.
 
@@ -731,8 +792,8 @@ def wilcoxon_vs_reference(
             })
         w_df = pd.DataFrame(w_rows).sort_values(f"{metric}_mean").reset_index(drop=True)
         w_df["p_holm"] = _holm_bonferroni(w_df["p_raw"].to_numpy())
-        w_df["sig_raw"] = w_df["p_raw"].map(_sig_stars)
-        w_df["sig_holm"] = w_df["p_holm"].map(_sig_stars)
+        w_df["sig_raw"] = w_df["p_raw"].map(lambda p: _sig_stars(p, alpha=alpha))
+        w_df["sig_holm"] = w_df["p_holm"].map(lambda p: _sig_stars(p, alpha=alpha))
         rows.append(w_df)
     if not rows:
         return pd.DataFrame()
@@ -745,6 +806,7 @@ def wilcoxon_vs_best(
     per_topic_df: pd.DataFrame,
     metric: str = "mase",
     windows: Iterable[str] = WINDOWS,
+    alpha: float = 0.05,
 ) -> pd.DataFrame:
     """Paired two-sided Wilcoxon signed-rank test of the #1 model (lowest mean) vs all others per regime."""
     frames = []
@@ -752,7 +814,7 @@ def wilcoxon_vs_best(
         sub = per_topic_df[per_topic_df["window"] == w]
         means = sub.groupby("model")[metric].mean().sort_values()
         best_model = str(means.index[0])
-        frames.append(wilcoxon_vs_reference(sub, ref_model=best_model, metric=metric, windows=[w]))
+        frames.append(wilcoxon_vs_reference(sub, ref_model=best_model, metric=metric, windows=[w], alpha=alpha))
     out = pd.concat(frames, ignore_index=True)
     out["window"] = out["window"].astype(WINDOW_ORDER)
     return out.sort_values(["window", f"{metric}_mean"]).reset_index(drop=True)
@@ -762,6 +824,7 @@ def wilcoxon_pairwise_matrix(
     per_topic_df: pd.DataFrame,
     metric: str = "mase",
     windows: Iterable[str] = WINDOWS,
+    alpha: float = 0.05,
 ) -> pd.DataFrame:
     """All unordered pairwise two-sided Wilcoxon signed-rank tests per regime with Holm-Bonferroni adjustment."""
     frames = []
@@ -784,12 +847,56 @@ def wilcoxon_pairwise_matrix(
                 })
         w_df = pd.DataFrame(w_rows)
         w_df["p_holm"] = _holm_bonferroni(w_df["p_raw"].to_numpy())
-        w_df["sig_raw"] = w_df["p_raw"].map(_sig_stars)
-        w_df["sig_holm"] = w_df["p_holm"].map(_sig_stars)
+        w_df["sig_raw"] = w_df["p_raw"].map(lambda p: _sig_stars(p, alpha=alpha))
+        w_df["sig_holm"] = w_df["p_holm"].map(lambda p: _sig_stars(p, alpha=alpha))
         frames.append(w_df)
     out = pd.concat(frames, ignore_index=True)
     out["window"] = out["window"].astype(WINDOW_ORDER)
     return out
+
+
+def wilcoxon_tier_comparison(
+    tier_pt: pd.DataFrame,
+    base_pt: pd.DataFrame,
+    metric: str = "mase",
+    windows: Iterable[str] = WINDOWS,
+    alpha: float = 0.10,
+) -> pd.DataFrame:
+    """Paired two-sided Wilcoxon test of each model in `tier_pt` vs. the same model in `base_pt`.
+
+    Negative `mean_diff` / `median_diff` and positive `rank_biserial` mean the new tier IMPROVED
+    the model relative to the base tier (lower error).
+    """
+    common_models = sorted(set(tier_pt["model"]).intersection(set(base_pt["model"])))
+    frames = []
+    for w in windows:
+        w_rows = []
+        for m in common_models:
+            t_sub = tier_pt[(tier_pt["window"] == w) & (tier_pt["model"] == m)][["unique_id", metric]]
+            b_sub = base_pt[(base_pt["window"] == w) & (base_pt["model"] == m)][["unique_id", metric]]
+            pair = t_sub.merge(b_sub, on="unique_id", suffixes=("_tier", "_base")).dropna()
+            if len(pair) == 0:
+                continue
+            st = _paired_wilcoxon_stats(pair[f"{metric}_tier"].to_numpy(), pair[f"{metric}_base"].to_numpy())
+            w_rows.append({
+                "window": w,
+                "model": m,
+                f"{metric}_base": float(pair[f"{metric}_base"].mean()),
+                f"{metric}_tier": float(pair[f"{metric}_tier"].mean()),
+                **st,
+                "direction": "Improved" if st["rank_biserial"] > 0 else ("Worse" if st["rank_biserial"] < 0 else "Tie"),
+            })
+        if w_rows:
+            w_df = pd.DataFrame(w_rows).sort_values("mean_diff").reset_index(drop=True)
+            w_df["p_holm"] = _holm_bonferroni(w_df["p_raw"].to_numpy())
+            w_df["sig_raw"] = w_df["p_raw"].map(lambda p: _sig_stars(p, alpha=alpha))
+            w_df["sig_holm"] = w_df["p_holm"].map(lambda p: _sig_stars(p, alpha=alpha))
+            frames.append(w_df)
+    if not frames:
+        return pd.DataFrame()
+    out = pd.concat(frames, ignore_index=True)
+    out["window"] = out["window"].astype(WINDOW_ORDER)
+    return out.sort_values(["window", "mean_diff"]).reset_index(drop=True)
 
 
 def plot_all_models_mase_comparison(
@@ -797,8 +904,10 @@ def plot_all_models_mase_comparison(
     wilcox_naive_df: pd.DataFrame,
     save_path: Path,
     title: str | None = None,
+    alpha: float = 0.05,
+    windows: Iterable[str] | None = None,
 ) -> Path:
-    """Plot a 3-panel Mean MASE bar chart with Holm-Bonferroni significance stars vs. Naive."""
+    """Plot a multi-panel Mean MASE bar chart with Holm-Bonferroni significance stars vs. Naive."""
     sig_map = {
         (str(r["window"]), str(r["model"])): (str(r["sig_holm"]), str(r["direction"]))
         for _, r in wilcox_naive_df.iterrows()
@@ -812,10 +921,12 @@ def plot_all_models_mase_comparison(
     df_plot = summary_df.copy()
     if "family" not in df_plot.columns:
         df_plot["family"] = df_plot["model"].map(FAMILY_MAP).fillna("Other")
+    use_windows = [w for w in WINDOWS if w in set(df_plot["window"].astype(str))] if windows is None else list(windows)
 
-    fig, axes = plt.subplots(1, len(WINDOWS), figsize=(19.5, 6.2), constrained_layout=True)
+    fig, axes = plt.subplots(1, len(use_windows), figsize=(6.5 * len(use_windows), 6.2), constrained_layout=True)
+    axes = np.atleast_1d(axes)
 
-    for ax, w in zip(axes, WINDOWS):
+    for ax, w in zip(axes, use_windows):
         sub = df_plot[df_plot["window"] == w].sort_values("mase_mean", ascending=False).reset_index(drop=True)
         naive_val = float(sub.loc[sub["model"] == "Naive", "mase_mean"].iloc[0])
         colors = [FAMILY_COLORS.get(f, "#888888") for f in sub["family"]]
@@ -872,11 +983,15 @@ def plot_all_models_mase_comparison(
         handles=legend_handles, loc="upper center", bbox_to_anchor=(0.5, 1.055),
         ncol=len(present_fams), frameon=False, fontsize=9.0,
     )
+    sig_legend = (
+        "† p<0.10, * p<0.05, ** p<0.01, *** p<0.001"
+        if alpha >= 0.10
+        else "* p<0.05, ** p<0.01, *** p<0.001"
+    )
     fig.suptitle(
         title or (
             "Tier 1 (ts_only) Simplex-Normalized Benchmark — All 292 CS Topics\n"
-            "(Stars vs. Naive via Paired Wilcoxon Signed-Rank Test, Holm–Bonferroni: "
-            "* p<0.05, ** p<0.01, *** p<0.001; green=better, red=worse)"
+            f"(Stars vs. Naive via Paired Wilcoxon Signed-Rank Test, Holm–Bonferroni: {sig_legend}; green=better, red=worse)"
         ),
         fontsize=12.0, fontweight="bold", y=1.12,
     )
@@ -894,40 +1009,62 @@ def plot_wilcoxon_pairwise_heatmap(
     metric: str = "mase",
     title: str | None = None,
     use_holm: bool = True,
+    alpha: float = 0.05,
+    windows: Iterable[str] | None = None,
 ) -> Path:
     """Plot a 3-panel pairwise Wilcoxon significance heatmap (row model vs column model).
 
     Cells are colored by direction & significance level (green = row significantly better than col,
     red = row significantly worse than col, light gray = not significant after correction), annotated
-    with significance stars (`***`, `**`, `*`).
+    with significance stars (`***`, `**`, `*`, and `†` when `alpha >= 0.10`).
     """
     p_col = "p_holm" if use_holm else "p_raw"
-    # Discrete codes: -3..-1 (row significantly worse), 0 (ns), +1..+3 (row significantly better), 4 (diag)
-    cmap = ListedColormap([
-        "#b2182b",  # -3: worse p < 0.001
-        "#ef8a62",  # -2: worse p < 0.01
-        "#fddbc7",  # -1: worse p < 0.05
-        "#f0f0f0",  #  0: ns
-        "#d9f0d3",  # +1: better p < 0.05
-        "#7fbf7b",  # +2: better p < 0.01
-        "#1b7837",  # +3: better p < 0.001
-        "#ffffff",  # +4: diagonal
-    ])
+    include_p10 = alpha >= 0.10
+    if include_p10:
+        # Discrete codes: -4..-1 (worse), 0 (ns), +1..+4 (better), +5 (diag)
+        cmap = ListedColormap([
+            "#b2182b",  # -4: worse p < 0.001
+            "#ef8a62",  # -3: worse p < 0.01
+            "#fddbc7",  # -2: worse p < 0.05
+            "#fef0d9",  # -1: worse p < 0.10
+            "#f0f0f0",  #  0: ns
+            "#edf8e9",  # +1: better p < 0.10
+            "#bae4b3",  # +2: better p < 0.05
+            "#74c476",  # +3: better p < 0.01
+            "#1b7837",  # +4: better p < 0.001
+            "#ffffff",  # +5: diagonal
+        ])
+        offset, diag_code, vmax = 4, 5, 9
+    else:
+        # Discrete codes: -3..-1 (row significantly worse), 0 (ns), +1..+3 (row significantly better), 4 (diag)
+        cmap = ListedColormap([
+            "#b2182b",  # -3: worse p < 0.001
+            "#ef8a62",  # -2: worse p < 0.01
+            "#fddbc7",  # -1: worse p < 0.05
+            "#f0f0f0",  #  0: ns
+            "#d9f0d3",  # +1: better p < 0.05
+            "#7fbf7b",  # +2: better p < 0.01
+            "#1b7837",  # +3: better p < 0.001
+            "#ffffff",  # +4: diagonal
+        ])
+        offset, diag_code, vmax = 3, 4, 7
 
-    fig, axes = plt.subplots(1, 3, figsize=(21.5, 7.2), constrained_layout=True)
+    use_windows = [w for w in WINDOWS if w in set(per_topic_df["window"].astype(str))] if windows is None else list(windows)
+    fig, axes = plt.subplots(1, len(use_windows), figsize=(7.2 * len(use_windows), 7.2), constrained_layout=True)
+    axes = np.atleast_1d(axes)
     regime_titles = {
         "emerging": "Emerging (2008–2010, n=292)",
         "established": "Established (2017–2019, n=292)",
         "full": "Full (2023–2025, n=292)",
     }
 
-    for ax, w in zip(axes, WINDOWS):
+    for ax, w in zip(axes, use_windows):
         sub = per_topic_df[per_topic_df["window"] == w]
         order = sub.groupby("model")[metric].mean().sort_values().index.tolist()
         m = len(order)
         idx_map = {name: i for i, name in enumerate(order)}
         grid = np.zeros((m, m), dtype=int)
-        np.fill_diagonal(grid, 4)
+        np.fill_diagonal(grid, diag_code)
         labels = [["" for _ in range(m)] for _ in range(m)]
 
         pw = pairwise_df[pairwise_df["window"] == w]
@@ -935,14 +1072,26 @@ def plot_wilcoxon_pairwise_heatmap(
             i, j = idx_map[r["model_a"]], idx_map[r["model_b"]]
             p = float(r[p_col])
             r_rb = float(r["rank_biserial"])  # > 0 means a better than b
-            if p < 0.001:
-                lvl, star = 3, "***"
-            elif p < 0.01:
-                lvl, star = 2, "**"
-            elif p < 0.05:
-                lvl, star = 1, "*"
+            if include_p10:
+                if p < 0.001:
+                    lvl, star = 4, "***"
+                elif p < 0.01:
+                    lvl, star = 3, "**"
+                elif p < 0.05:
+                    lvl, star = 2, "*"
+                elif p < 0.10:
+                    lvl, star = 1, "†"
+                else:
+                    lvl, star = 0, ""
             else:
-                lvl, star = 0, ""
+                if p < 0.001:
+                    lvl, star = 3, "***"
+                elif p < 0.01:
+                    lvl, star = 2, "**"
+                elif p < 0.05:
+                    lvl, star = 1, "*"
+                else:
+                    lvl, star = 0, ""
 
             sgn = 1 if r_rb > 0 else (-1 if r_rb < 0 else 0)
             grid[i, j] = sgn * lvl
@@ -950,15 +1099,14 @@ def plot_wilcoxon_pairwise_heatmap(
             labels[i][j] = star
             labels[j][i] = star
 
-        # Map codes [-3..4] -> color indices [0..7]
-        ax.imshow(grid + 3, cmap=cmap, vmin=0, vmax=7, aspect="equal")
+        ax.imshow(grid + offset, cmap=cmap, vmin=0, vmax=vmax, aspect="equal")
         for i in range(m):
             for j in range(m):
                 if i == j:
                     ax.text(j, i, "—", ha="center", va="center", fontsize=7.5, color="#bbbbbb")
                 elif labels[i][j]:
-                    txt_color = "white" if abs(grid[i, j]) == 3 else "#111111"
-                    ax.text(j, i, labels[i][j], ha="center", va="center", fontsize=7.2, fontweight="bold", color=txt_color)
+                    txt_color = "white" if abs(grid[i, j]) == offset else "#111111"
+                    ax.text(j, i, labels[i][j], ha="center", va="center", fontsize=7.5, fontweight="bold", color=txt_color)
 
         ax.set_xticks(np.arange(m))
         ax.set_yticks(np.arange(m))
@@ -970,29 +1118,297 @@ def plot_wilcoxon_pairwise_heatmap(
         ax.tick_params(which="minor", bottom=False, left=False)
         ax.set_title(regime_titles.get(w, w), fontsize=11.0, fontweight="bold", pad=8)
 
-    legend_handles = [
-        Patch(facecolor="#1b7837", edgecolor="#444", label="Row better (p < 0.001, ***)"),
-        Patch(facecolor="#7fbf7b", edgecolor="#444", label="Row better (p < 0.01, **)"),
-        Patch(facecolor="#d9f0d3", edgecolor="#444", label="Row better (p < 0.05, *)"),
-        Patch(facecolor="#f0f0f0", edgecolor="#444", label="Not significant (ns)"),
-        Patch(facecolor="#fddbc7", edgecolor="#444", label="Row worse (p < 0.05, *)"),
-        Patch(facecolor="#ef8a62", edgecolor="#444", label="Row worse (p < 0.01, **)"),
-        Patch(facecolor="#b2182b", edgecolor="#444", label="Row worse (p < 0.001, ***)"),
-    ]
+    if include_p10:
+        legend_handles = [
+            Patch(facecolor="#1b7837", edgecolor="#444", label="Row better (p<0.001, ***)"),
+            Patch(facecolor="#74c476", edgecolor="#444", label="Row better (p<0.01, **)"),
+            Patch(facecolor="#bae4b3", edgecolor="#444", label="Row better (p<0.05, *)"),
+            Patch(facecolor="#edf8e9", edgecolor="#444", label="Row better (p<0.10, †)"),
+            Patch(facecolor="#f0f0f0", edgecolor="#444", label="ns"),
+            Patch(facecolor="#fef0d9", edgecolor="#444", label="Row worse (p<0.10, †)"),
+            Patch(facecolor="#fddbc7", edgecolor="#444", label="Row worse (p<0.05, *)"),
+            Patch(facecolor="#ef8a62", edgecolor="#444", label="Row worse (p<0.01, **)"),
+            Patch(facecolor="#b2182b", edgecolor="#444", label="Row worse (p<0.001, ***)"),
+        ]
+        leg_ncol = 5
+    else:
+        legend_handles = [
+            Patch(facecolor="#1b7837", edgecolor="#444", label="Row better (p < 0.001, ***)"),
+            Patch(facecolor="#7fbf7b", edgecolor="#444", label="Row better (p < 0.01, **)"),
+            Patch(facecolor="#d9f0d3", edgecolor="#444", label="Row better (p < 0.05, *)"),
+            Patch(facecolor="#f0f0f0", edgecolor="#444", label="Not significant (ns)"),
+            Patch(facecolor="#fddbc7", edgecolor="#444", label="Row worse (p < 0.05, *)"),
+            Patch(facecolor="#ef8a62", edgecolor="#444", label="Row worse (p < 0.01, **)"),
+            Patch(facecolor="#b2182b", edgecolor="#444", label="Row worse (p < 0.001, ***)"),
+        ]
+        leg_ncol = 7
     fig.legend(
         handles=legend_handles,
         loc="upper center",
-        bbox_to_anchor=(0.5, 1.045),
-        ncol=7,
+        bbox_to_anchor=(0.5, 1.055 if include_p10 else 1.045),
+        ncol=leg_ncol,
         frameon=False,
-        fontsize=8.6,
+        fontsize=8.4,
     )
     corr_label = "Holm–Bonferroni adjusted" if use_holm else "Unadjusted"
     fig.suptitle(
         title or f"Pairwise Paired Wilcoxon Signed-Rank Test on Per-Topic {metric.upper()} ({corr_label}, Models Ordered Best → Worst)",
         fontsize=12.8,
         fontweight="bold",
-        y=1.085,
+        y=1.105 if include_p10 else 1.085,
+    )
+    save_path = Path(save_path)
+    save_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(save_path, dpi=180, bbox_inches="tight")
+    plt.close(fig)
+    return save_path
+
+
+def plot_tier2_feature_group_comparison(
+    summary_5col_df: pd.DataFrame,
+    wilcoxon_by_group: dict[str, pd.DataFrame],
+    save_path: Path,
+    title: str | None = None,
+) -> Path:
+    """Plot a 3-panel grouped Mean MASE comparison across all 5 Tier 2 feature groups.
+
+    Annotates bars with Holm-Bonferroni significance stars vs. Tier 1 (`Lagged Shares Only`):
+    green = significantly better than Tier 1, red = significantly worse than Tier 1.
+    """
+    # Map (window, model, feature_group) -> (sig_holm, direction) vs. Tier 1
+    w_map: dict[tuple[str, str, str], tuple[str, str]] = {}
+    for grp_lbl, dfw in wilcoxon_by_group.items():
+        for _, r in dfw.iterrows():
+            w_map[(str(r["window"]), str(r["model"]), grp_lbl)] = (str(r["sig_holm"]), str(r["direction"]))
+
+    models = ["HuberRidge", "RandomForest", "TiDE", "TabPFN_v2"]
+    model_labels = ["Huber-Ridge", "Random Forest", "TiDE", "TabPFN v2"]
+    groups_all = [
+        ("Lagged Shares Only (3)",          "Lagged Shares Only (3)",    "#5b6d82"),
+        ("+ Venue Mix & Reviews (10)",      "+ Venue Mix & Reviews (10)", "#f2a65a"),
+        ("+ 3-Yr Growth (4)",               "+ 3-Yr Growth (4)",         "#2ca02c"),
+        ("+ Top-50 Inst. (4)",              "+ Top-50 Inst. (4)",        "#d64550"),
+        ("+ All Publication Features (12)", "+ All Pub. Features (12)",  "#7b5ea7"),
+    ]
+    regime_specs = [
+        ("emerging",    "Emerging (2008–2010, n=292)",    groups_all[:3], (1.20, 1.54)),
+        ("established", "Established (2017–2019, n=292)", groups_all,     (1.80, 2.26)),
+        ("full",        "Full (2023–2025, n=292)",        groups_all,     (2.35, 3.22)),
+    ]
+
+    fig, axes = plt.subplots(
+        1, 3, figsize=(21.5, 6.4), constrained_layout=True, gridspec_kw={"width_ratios": [1.0, 1.42, 1.42]}
+    )
+
+    for ax, (w, rtitle, grps, ylim) in zip(axes, regime_specs):
+        sub = summary_5col_df[summary_5col_df["window"] == w]
+        naive_val = float(sub[sub["model"] == "Naive"]["mase_mean"].iloc[0])
+        n_g = len(grps)
+        x = np.arange(len(models)) * 1.12
+        width = 0.86 / n_g
+
+        ax.axhline(naive_val, color="#222222", linestyle="--", linewidth=1.35, zorder=2)
+
+        for gi, (g_key, g_short, col) in enumerate(grps):
+            vals = []
+            for m in models:
+                row = sub[(sub["model"] == m) & (sub["feature_group"] == g_key)]
+                vals.append(float(row["mase_mean"].iloc[0]) if len(row) else np.nan)
+            offs = x + (gi - (n_g - 1) / 2.0) * width
+            ax.bar(
+                offs, vals, width=width * 0.90, color=col, edgecolor="#333333",
+                linewidth=0.5, alpha=0.90, zorder=3, label=g_short if w == "established" else None,
+            )
+
+            for xi, m, val in zip(offs, models, vals):
+                if np.isnan(val):
+                    continue
+                star, direction = w_map.get((w, m, g_key), ("ns", "Tie"))
+                if star != "ns" and g_key != "Lagged Shares Only (3)":
+                    lbl = f"{val:.3f}\n{star}"
+                    tcol = "#1b7837" if direction == "Improved" else "#b2182b"
+                    fw = "bold"
+                else:
+                    lbl = f"{val:.3f}"
+                    tcol = "#222222"
+                    fw = "normal"
+                ax.text(
+                    xi, val + (ylim[1] - ylim[0]) * 0.012, lbl,
+                    ha="center", va="bottom", fontsize=6.6, fontweight=fw, color=tcol, zorder=5,
+                )
+
+        if w == "full":
+            ax.text(
+                x[0] - 0.48, naive_val - (ylim[1] - ylim[0]) * 0.015, f"Naive = {naive_val:.3f}",
+                ha="left", va="top", fontsize=8.3, fontweight="bold", color="#222222",
+                bbox=dict(facecolor="white", alpha=0.85, edgecolor="none", pad=1.2),
+            )
+        elif w == "established":
+            ax.text(
+                x[0] - 0.48, naive_val + (ylim[1] - ylim[0]) * 0.015, f"Naive = {naive_val:.3f}",
+                ha="left", va="bottom", fontsize=8.3, fontweight="bold", color="#222222",
+                bbox=dict(facecolor="white", alpha=0.85, edgecolor="none", pad=1.2),
+            )
+        else:
+            ax.text(
+                x[-1] + 0.42, naive_val + (ylim[1] - ylim[0]) * 0.015, f"Naive = {naive_val:.3f}",
+                ha="right", va="bottom", fontsize=8.3, fontweight="bold", color="#222222",
+                bbox=dict(facecolor="white", alpha=0.85, edgecolor="none", pad=1.2),
+            )
+
+        ax.set_xticks(x)
+        ax.set_xticklabels(model_labels, fontsize=9.8, fontweight="bold")
+        ax.set_xlim(x[0] - 0.56, x[-1] + 0.56)
+        ax.set_ylim(*ylim)
+        ax.set_ylabel("Mean MASE (lower is better)", fontsize=9.8)
+        ax.set_title(rtitle, fontsize=11.5, fontweight="bold", pad=8)
+        ax.grid(axis="y", alpha=0.3, zorder=0)
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+
+    handles, labels = axes[1].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.5, 1.07), ncol=5, frameon=False, fontsize=9.5)
+    fig.suptitle(
+        title or (
+            "Tier 2 Feature-Group Comparison — Mean MASE Across All 292 CS Topics\n"
+            "(Stars vs. Lagged Shares Only via Paired Wilcoxon Signed-Rank Test, Holm–Bonferroni: "
+            "† p<0.10, * p<0.05, ** p<0.01, *** p<0.001; green=better, red=worse)"
+        ),
+        fontsize=12.4, fontweight="bold", y=1.14,
+    )
+    save_path = Path(save_path)
+    save_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(save_path, dpi=180, bbox_inches="tight")
+    plt.close(fig)
+    return save_path
+
+
+def plot_permutation_importance_dotplot(
+    perm_df: pd.DataFrame,
+    save_path: Path,
+    windows: Iterable[str] = ("established", "full"),
+    title: str | None = None,
+) -> Path:
+    """Plot a 2-panel cross-model permutation importance dotplot with 4-model median bars."""
+    df_p = perm_df[~perm_df["feature"].str.startswith("y_lag")].copy()
+    model_styles = {
+        "HuberRidge":   ("Huber-Ridge",   "#fd8d3c", "D", 65),
+        "RandomForest": ("Random Forest", "#41ab5d", "s", 65),
+        "TiDE":         ("TiDE",          "#d62728", "o", 70),
+        "TabPFN_v2":    ("TabPFN v2",     "#9467bd", "^", 75),
+    }
+    regime_titles = {
+        "emerging": "Emerging (2008–2010, n=292)",
+        "established": "Established (2017–2019, n=292)",
+        "full": "Full (2023–2025, n=292)",
+    }
+    use_windows = list(windows)
+    fig, axes = plt.subplots(1, len(use_windows), figsize=(8.25 * len(use_windows), 6.2), constrained_layout=True)
+    axes = np.atleast_1d(axes)
+
+    for idx_w, (ax, w) in enumerate(zip(axes, use_windows)):
+        sub = df_p[df_p["window"] == w]
+        piv = sub.pivot(index="feature", columns="model", values="perm_mase_mean")
+        order = piv.median(axis=1).sort_values(ascending=True).index.tolist()
+        piv = piv.reindex(order)
+        y_pos = np.arange(len(order))
+
+        med_vals = piv.median(axis=1).to_numpy()
+        bar_cols = ["#b8e0b8" if v > 0 else "#f4b8b8" for v in med_vals]
+        ax.barh(
+            y_pos, med_vals, height=0.52, color=bar_cols, alpha=0.68,
+            edgecolor="#555555", linewidth=0.6, zorder=2,
+            label="4-Model Median" if idx_w == 0 else None,
+        )
+        ax.axvline(0.0, color="#222222", linestyle="--", linewidth=1.25, zorder=1)
+
+        present_models = [m for m in model_styles if m in piv.columns]
+        for m_key in present_models:
+            m_lbl, col, mk, sz = model_styles[m_key]
+            ax.scatter(
+                piv[m_key].to_numpy(), y_pos, color=col, marker=mk, s=sz,
+                edgecolor="#222222", linewidth=0.65, zorder=4,
+                label=m_lbl if idx_w == 0 else None,
+            )
+
+        xmin, xmax = ax.get_xlim()
+        span = xmax - xmin
+        ax.set_xlim(xmin - span * 0.04, xmax + span * 0.16)
+        n_m = len(present_models)
+        for yi, feat_name in enumerate(order):
+            k_pos = int((piv.loc[feat_name, present_models] > 0).sum())
+            tcol = "#1b7837" if k_pos == n_m else ("#b2182b" if k_pos <= 1 else "#444444")
+            ax.text(xmax + span * 0.03, yi, f"{k_pos}/{n_m} +", va="center", ha="left", fontsize=9.0, fontweight="bold", color=tcol)
+
+        ax.set_yticks(y_pos)
+        ax.set_yticklabels(order, fontsize=10.0)
+        ax.set_xlabel("Permutation Δ Mean MASE (+ = useful signal, − = hurts forecast)", fontsize=9.6)
+        ax.set_title(regime_titles.get(w, w), fontsize=11.5, fontweight="bold", pad=8)
+        ax.grid(axis="x", alpha=0.3, zorder=0)
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+
+    handles, labels = axes[0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.5, 1.06), ncol=len(labels), frameon=False, fontsize=9.5)
+    fig.suptitle(
+        title or (
+            "4-Model Permutation Importance — Publication Features Only (`pub_all`, 9 Covariates)\n"
+            "(Bars = 4-Model Median; Markers = Individual Models; Right Labels = Models with Positive Signal)"
+        ),
+        fontsize=12.4, fontweight="bold", y=1.13,
+    )
+    save_path = Path(save_path)
+    save_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(save_path, dpi=180, bbox_inches="tight")
+    plt.close(fig)
+    return save_path
+
+
+def plot_permutation_importance_heatmap(
+    perm_df: pd.DataFrame,
+    save_path: Path,
+    windows: Iterable[str] = ("established", "full"),
+    title: str | None = None,
+) -> Path:
+    """Plot a 2-panel cross-model permutation importance heatmap on publication covariates."""
+    df_p = perm_df[~perm_df["feature"].str.startswith("y_lag")].copy()
+    model_order = [m for m in ("HuberRidge", "RandomForest", "TiDE", "TabPFN_v2") if m in set(df_p["model"])]
+    regime_titles = {
+        "emerging": "Emerging (2008–2010, n=292)",
+        "established": "Established (2017–2019, n=292)",
+        "full": "Full (2023–2025, n=292)",
+    }
+    use_windows = list(windows)
+    fig, axes = plt.subplots(1, len(use_windows), figsize=(7.75 * len(use_windows), 6.0), constrained_layout=True)
+    axes = np.atleast_1d(axes)
+
+    for ax, w in zip(axes, use_windows):
+        sub = df_p[df_p["window"] == w]
+        piv = sub.pivot(index="feature", columns="model", values="perm_mase_mean").reindex(columns=model_order)
+        order_f = piv.mean(axis=1).sort_values(ascending=False).index.tolist()
+        piv = piv.reindex(order_f)
+        mat = piv.to_numpy(dtype=float)
+        vmax = max(0.10, float(np.percentile(np.abs(mat), 98)))
+        im = ax.imshow(mat, cmap="RdYlGn", vmin=-vmax, vmax=vmax, aspect="auto")
+        for i in range(mat.shape[0]):
+            for j in range(mat.shape[1]):
+                v = mat[i, j]
+                txt_col = "white" if abs(v) > vmax * 0.62 else "#111111"
+                ax.text(j, i, f"{v:+.3f}", ha="center", va="center", fontsize=9.2, fontweight="bold", color=txt_col)
+        ax.set_xticks(np.arange(len(model_order)))
+        ax.set_xticklabels(model_order, fontsize=9.8, fontweight="bold")
+        ax.set_yticks(np.arange(len(order_f)))
+        ax.set_yticklabels(order_f, fontsize=9.5)
+        ax.set_title(regime_titles.get(w, w), fontsize=11.5, fontweight="bold", pad=8)
+        cbar = fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+        cbar.set_label("Permutation Δ Mean MASE (+ = helps, − = hurts)", fontsize=8.8)
+
+    fig.suptitle(
+        title or (
+            "Cross-Model Permutation Importance — All Publication Features (`pub_all`, 12 feats)\n"
+            "Green (> 0): shuffling worsens MASE (useful signal)  |  Red (< 0): shuffling improves MASE (hurts forecast)"
+        ),
+        fontsize=12.4, fontweight="bold",
     )
     save_path = Path(save_path)
     save_path.parent.mkdir(parents=True, exist_ok=True)
