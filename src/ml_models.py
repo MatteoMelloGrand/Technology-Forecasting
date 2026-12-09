@@ -9,6 +9,7 @@ Implemented model families (7 models, reusable across Tiers 1–3):
   6. Chronos-3 Base    (`run_chronos3_evaluation`) — zero-shot time-series FM (median + cross-learning)
   7. TiDE              (`tune_and_evaluate_tide`, `plot_tide_tuning`) — PyTorch ResBlock + linear skip highway
   8. Diagnostics       (`compute_cross_model_permutation_importance`) — post-hoc model-agnostic permutation ΔMASE
+  9. Tier 3 Residuals  (`generate_causal_oof_predictions`, `fit_predict_stage2_huber_ridge`, `fit_predict_stage2_nonlinear`) — 2-stage OOF residual models
 
 Standard locked-in protocol:
   - Training objective : Unweighted L1 / MAE (trees & TiDE), Huber + Ridge (linear), predictive median (FMs)
@@ -53,6 +54,7 @@ from src.ml_pipeline import (
     compute_test_origin_scales,
     evaluate_predictions,
     get_regime_configs,
+    normalize_simplex_array,
     val_topic_metrics,
 )
 
@@ -1612,3 +1614,572 @@ def compute_cross_model_permutation_importance(
 
     out = pd.read_csv(cache_csv)
     return out[~out["feature"].str.startswith("y_lag")].reset_index(drop=True)
+
+
+# =============================================================================
+# 9. Tier 3 — Strictly Causal Stage-1 OOF Residuals & Stage-2 Huber-Ridge
+# =============================================================================
+def generate_causal_oof_predictions(
+    panel: pd.DataFrame,
+    feature_cols: list[str],
+    base_tier: str,
+    cache_parquet: Path,
+    origin_specs: Sequence[tuple[int, tuple[int, ...], list[tuple[int, list[int]]]]] = (
+        (2020, (1, 2), [(2014, [1, 2, 3]), (2017, [1, 2, 3])]),
+        (2021, (1,),   [(2015, [1, 2, 3]), (2018, [1, 2, 3])]),
+    ),
+    load_if_exists: bool = True,
+    device: str | None = None,
+) -> pd.DataFrame:
+    """Generate strictly causal Stage-1 OOF predictions & MASE-scaled residuals for all 4 models.
+
+    At each pre-test origin `t` (default: `2020` for `h=1,2` and `2021` for `h=1`, all targets <= 2022),
+    hyperparameters are tuned strictly on inner CV folds ending <= `t`, models are refit on targets <= `t`,
+    and predictions are simplex-normalized across all 292 topics before computing `residual` and `u_target`.
+    """
+    cache_parquet = Path(cache_parquet)
+    target_models = {"HuberRidge", "RandomForest", "TiDE", "TabPFN_v2"}
+    if load_if_exists and cache_parquet.exists():
+        cached = pd.read_parquet(cache_parquet)
+        if target_models.issubset(set(cached["model"].unique())):
+            return cached
+
+    dev = device or ("cuda" if torch.cuda.is_available() else "cpu")
+    feat_ok = panel[feature_cols].notna().all(axis=1)
+    n_lags = sum(1 for c in feature_cols if c.startswith("y_lag"))
+    lag_cols = [f"y_lag{k}" for k in range(n_lags)]
+    rf_mf_grid = (0.25, 0.5, 0.75, 1.0) if len(feature_cols) > 4 else (1, 2, 3, len(feature_cols))
+
+    rows: list[dict] = []
+    done_models: set[str] = set()
+    if cache_parquet.exists():
+        prev = pd.read_parquet(cache_parquet)
+        rows = prev.to_dict("records")
+        done_models = set(prev["model"].unique())
+
+    def _save_ckpt() -> None:
+        cache_parquet.parent.mkdir(parents=True, exist_ok=True)
+        pd.DataFrame(rows).to_parquet(cache_parquet, index=False)
+
+    def _append_block(model_name: str, origin_yr: int, h: int, orig_df: pd.DataFrame, y_raw: np.ndarray, scales: dict) -> None:
+        y_sim = normalize_simplex_array(y_raw)
+        y_true = orig_df[f"y_t_plus_{h}"].to_numpy(dtype=float)
+        ds_arr = orig_df[f"target_year_{h}"].to_numpy(dtype=int)
+        for tk, tname, sf, ds_val, yt, yp in zip(
+            orig_df["topic_key"].to_numpy(),
+            orig_df["topic_name"].to_numpy(),
+            orig_df["subfield"].to_numpy(),
+            ds_arr,
+            y_true,
+            y_sim,
+        ):
+            sc = float(scales[str(tk)])
+            res = float(yt - yp)
+            rows.append({
+                "base_tier": base_tier,
+                "model": model_name,
+                "origin_year": int(origin_yr),
+                "h": int(h),
+                "ds": int(ds_val),
+                "unique_id": str(tk),
+                "topic_name": str(tname),
+                "subfield": str(sf),
+                "y_true": float(yt),
+                "y_pred_base": float(yp),
+                "causal_scale": sc,
+                "residual": res,
+                "u_target": float(res / (h * sc)),
+            })
+
+    # Precompute custom CV folds, origin slices, and causal scales per OOF origin
+    origin_ctx = {}
+    for origin_yr, h_tuple, fold_specs in origin_specs:
+        key = f"oof_{origin_yr}"
+        origin_ctx[origin_yr] = {
+            "key": key,
+            "horizons": tuple(h_tuple),
+            "fold_specs": fold_specs,
+            "cv_folds": build_temporal_cv_folds(panel, feature_cols, fold_specs={key: list(fold_specs)}, windows=[key]),
+            "orig_df": panel[(panel["year"] == int(origin_yr)) & feat_ok].sort_values("topic_key").reset_index(drop=True),
+            "scales": compute_causal_topic_scales(panel, cutoff_year=int(origin_yr)),
+        }
+
+    # 1. HuberRidge
+    if "HuberRidge" not in done_models:
+        for origin_yr, ctx in origin_ctx.items():
+            _, bp = tune_huber_ridge(ctx["cv_folds"], max_iter=1000, feature_set=base_tier)
+            params = bp[ctx["key"]]
+            X_te = ctx["orig_df"][feature_cols].to_numpy(dtype=float)
+            for h in ctx["horizons"]:
+                tr = panel[(panel[f"target_year_{h}"] <= origin_yr) & feat_ok & panel[f"y_t_plus_{h}"].notna()]
+                y_raw, _ = fit_predict_huber(
+                    tr[feature_cols].to_numpy(dtype=float), tr[f"y_t_plus_{h}"].to_numpy(dtype=float), X_te, params, h
+                )
+                _append_block("HuberRidge", origin_yr, h, ctx["orig_df"], y_raw, ctx["scales"])
+        _save_ckpt()
+
+    # 2. RandomForest
+    if "RandomForest" not in done_models:
+        for origin_yr, ctx in origin_ctx.items():
+            _, bp = tune_random_forest(ctx["cv_folds"], max_feat_grid=rf_mf_grid, feature_set=base_tier)
+            params = bp[ctx["key"]]
+            X_te = ctx["orig_df"][feature_cols].to_numpy(dtype=float)
+            for h in ctx["horizons"]:
+                tr = panel[(panel[f"target_year_{h}"] <= origin_yr) & feat_ok & panel[f"y_t_plus_{h}"].notna()]
+                y_raw, _ = fit_predict_rf(
+                    tr[feature_cols].to_numpy(dtype=float), tr[f"y_t_plus_{h}"].to_numpy(dtype=float), X_te, params, h
+                )
+                _append_block("RandomForest", origin_yr, h, ctx["orig_df"], y_raw, ctx["scales"])
+        _save_ckpt()
+
+    # 3. TiDE (strictly causal CV tuning per origin + 3-seed median ensemble refit)
+    if "TiDE" not in done_models:
+        for origin_yr, ctx in origin_ctx.items():
+            max_h = 3
+            best_score = (float("inf"), float("inf"))
+            best_cfg: dict = {}
+            for hd in (32, 64):
+                for dr in (0.0, 0.1):
+                    for lr in (1e-3, 3e-3):
+                        ckpt_scores: dict[int, list[dict]] = {ep: [] for ep in (60, 120, 200)}
+                        for vo, h_list in ctx["fold_specs"]:
+                            X_tr, L_tr, Y_tr, M_tr = _build_joint_tide_tensors(
+                                panel, feature_cols, vo, horizon=max_h, target_scale=1000.0
+                            )
+                            va_df = panel[(panel["year"] == vo) & feat_ok].copy()
+                            X_va = va_df[feature_cols].to_numpy(dtype=np.float32)
+                            L_va = va_df[lag_cols].to_numpy(dtype=np.float32) * 1000.0
+                            va_tk = va_df["topic_key"].to_numpy()
+                            va_sc = compute_causal_topic_scales(panel, cutoff_year=vo)
+                            s_va = np.array([va_sc[str(tk)] for tk in va_tk], dtype=float)
+                            preds_ep = _train_tide_single(
+                                X_tr, L_tr, Y_tr, M_tr, X_va, L_va,
+                                hidden_dim=hd, dropout=dr, lr=lr, weight_decay=1e-4,
+                                epoch_checkpoints=(60, 120, 200), seed=42, target_scale=1000.0, device=dev,
+                            )
+                            for ep, ymat in preds_ep.items():
+                                yt_all, yp_all, tk_all, sc_all = [], [], [], []
+                                for h in h_list:
+                                    mask_h = va_df[f"y_t_plus_{h}"].notna().to_numpy()
+                                    yt_all.append(va_df.loc[mask_h, f"y_t_plus_{h}"].to_numpy(dtype=float))
+                                    yp_all.append(np.clip(ymat[mask_h, h - 1], 0.0, 1.0))
+                                    tk_all.append(va_tk[mask_h])
+                                    sc_all.append(s_va[mask_h])
+                                ckpt_scores[ep].append(
+                                    val_topic_metrics(
+                                        np.concatenate(yt_all), np.concatenate(yp_all),
+                                        np.concatenate(tk_all), np.concatenate(sc_all),
+                                        normalize_simplex=True,
+                                    )
+                                )
+                        for ep, fdicts in ckpt_scores.items():
+                            agg = _agg_fold_scores(fdicts)
+                            sc_pair = (agg["val_mase_mean"], agg["val_mase_median"])
+                            if sc_pair < best_score:
+                                best_score = sc_pair
+                                best_cfg = {"hidden_dim": hd, "dropout": dr, "lr": lr, "weight_decay": 1e-4, "epochs": ep}
+
+            X_tr, L_tr, Y_tr, M_tr = _build_joint_tide_tensors(
+                panel, feature_cols, origin_yr, horizon=max_h, target_scale=1000.0
+            )
+            X_te = ctx["orig_df"][feature_cols].to_numpy(dtype=np.float32)
+            L_te = ctx["orig_df"][lag_cols].to_numpy(dtype=np.float32) * 1000.0
+            seed_outs = [
+                _train_tide_single(
+                    X_tr, L_tr, Y_tr, M_tr, X_te, L_te,
+                    hidden_dim=best_cfg["hidden_dim"], dropout=best_cfg["dropout"],
+                    lr=best_cfg["lr"], weight_decay=best_cfg["weight_decay"],
+                    epoch_checkpoints=(best_cfg["epochs"],), seed=100 + s_idx,
+                    target_scale=1000.0, device=dev,
+                )[best_cfg["epochs"]]
+                for s_idx in range(3)
+            ]
+            y_ens = np.clip(np.median(np.stack(seed_outs, axis=0), axis=0), 0.0, 1.0)
+            for h in ctx["horizons"]:
+                _append_block("TiDE", origin_yr, h, ctx["orig_df"], y_ens[:, h - 1], ctx["scales"])
+        if dev == "cuda":
+            torch.cuda.empty_cache()
+        _save_ckpt()
+
+    # 4. TabPFN_v2 (strictly single-origin 292-row predict calls for GPU safety)
+    if "TabPFN_v2" not in done_models:
+        tab_params = {"n_estimators": 8, "output_type": "median", "device": dev}
+        for origin_yr, ctx in origin_ctx.items():
+            X_te = ctx["orig_df"][feature_cols].to_numpy(dtype=float)
+            for h in ctx["horizons"]:
+                tr = panel[(panel[f"target_year_{h}"] <= origin_yr) & feat_ok & panel[f"y_t_plus_{h}"].notna()]
+                y_raw, _ = fit_predict_tabpfn(
+                    tr[feature_cols].to_numpy(dtype=float), tr[f"y_t_plus_{h}"].to_numpy(dtype=float), X_te, tab_params, h
+                )
+                _append_block("TabPFN_v2", origin_yr, h, ctx["orig_df"], y_raw, ctx["scales"])
+                if dev == "cuda":
+                    torch.cuda.empty_cache()
+                time.sleep(0.05)
+        _save_ckpt()
+
+    return pd.read_parquet(cache_parquet)
+
+
+def _standardize_cross_sectional(
+    df: pd.DataFrame,
+    feature_cols: list[str],
+    year_col: str = "year",
+) -> pd.DataFrame:
+    """Z-score each feature strictly cross-sectionally across topics within each calendar year."""
+    out = df[[year_col, "topic_key"] + feature_cols].copy()
+    for c in feature_cols:
+        grp = out.groupby(year_col)[c]
+        mu = grp.transform("mean")
+        sd = grp.transform("std").replace(0.0, 1.0).fillna(1.0)
+        out[c] = (out[c] - mu) / sd
+    return out
+
+
+def fit_predict_stage2_huber_ridge(
+    oof_df: pd.DataFrame,
+    base_test_pred: pd.DataFrame,
+    panel: pd.DataFrame,
+    stage2_cols: list[str],
+    model_name: str,
+    variant_tag: str,
+    test_scales: dict[tuple[str, str], float],
+    alpha_grid: Sequence[float] = (0.1, 0.3, 1.0, 3.0, 10.0, 30.0, 100.0, 300.0, 1000.0, 3000.0, 10000.0, float("inf")),
+    epsilon_grid: Sequence[float] = (1.35, 1.75),
+    allow_zero_fallback: bool = True,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, dict]:
+    """Fit a causal Stage-2 Huber-Ridge residual correction (`fit_intercept=False`) on OOF errors.
+
+    Targets the annualized causal-scale-normalized residual `u = (y_true - y_pred_base) / (h * s_{k,t})`.
+    Uses strictly temporal inner validation (`2020->2021` train, `2021->2022` & `2020->2022` val) when
+    both 2020 and 2021 origins are available, or 5-fold cross-topic CV when only 2021 is available
+    (e.g., when `cshare_growth` is included). Applies exact simplex post-processing at test time (2023–2025).
+    """
+    # Cross-sectionally standardize Stage-2 features within each calendar year (strictly causal)
+    z_panel = _standardize_cross_sectional(panel, stage2_cols, year_col="year")
+    z_panel = z_panel.rename(columns={"topic_key": "unique_id", "year": "origin_year"})
+
+    oof_m = oof_df[oof_df["model"] == model_name].merge(
+        z_panel, on=["unique_id", "origin_year"], how="left", validate="many_to_one"
+    )
+    oof_m = oof_m[oof_m[stage2_cols].notna().all(axis=1)].copy().reset_index(drop=True)
+    avail_origins = sorted(oof_m["origin_year"].unique().tolist())
+
+    cand_alphas = [float(a) for a in alpha_grid if (allow_zero_fallback or np.isfinite(a))]
+
+    def _fit_u_hat(X_tr: np.ndarray, u_tr: np.ndarray, X_va: np.ndarray, alpha: float, eps: float) -> np.ndarray:
+        if not np.isfinite(alpha):
+            return np.zeros(len(X_va), dtype=float)
+        reg = HuberRegressor(alpha=alpha, epsilon=eps, fit_intercept=False, max_iter=1000)
+        reg.fit(X_tr, u_tr)
+        return np.asarray(reg.predict(X_va), dtype=float)
+
+    # Inner hyperparameter tuning (strictly causal, zero test-set information)
+    best_alpha = float("inf")
+    best_eps = float(epsilon_grid[0])
+    val_mase_base = float("nan")
+    val_mase_best = float("inf")
+
+    if 2020 in avail_origins and 2021 in avail_origins:
+        cv_mode = "temporal_2020_to_2021"
+        tr_cv = oof_m[(oof_m["origin_year"] == 2020) & (oof_m["h"] == 1)].reset_index(drop=True)
+        va_blocks = [
+            oof_m[(oof_m["origin_year"] == 2021) & (oof_m["h"] == 1)].reset_index(drop=True),
+            oof_m[(oof_m["origin_year"] == 2020) & (oof_m["h"] == 2)].reset_index(drop=True),
+        ]
+        va_blocks = [b for b in va_blocks if len(b) > 0]
+        X_tr_cv = tr_cv[stage2_cols].to_numpy(dtype=float)
+        u_tr_cv = tr_cv["u_target"].to_numpy(dtype=float)
+
+        def _score_temporal(alpha: float, eps: float) -> float:
+            block_mases = []
+            for blk in va_blocks:
+                u_va = _fit_u_hat(X_tr_cv, u_tr_cv, blk[stage2_cols].to_numpy(dtype=float), alpha, eps)
+                y_corr = blk["y_pred_base"].to_numpy(dtype=float) + blk["h"].to_numpy(dtype=float) * blk["causal_scale"].to_numpy(dtype=float) * u_va
+                y_sim = normalize_simplex_array(y_corr)
+                mase_b = np.abs(blk["y_true"].to_numpy(dtype=float) - y_sim) / blk["causal_scale"].to_numpy(dtype=float)
+                block_mases.append(float(np.mean(mase_b)))
+            return float(np.mean(block_mases))
+
+        val_mase_base = _score_temporal(float("inf"), float(epsilon_grid[0]))
+        # Iterate from largest alpha (strongest shrinkage) to smallest so ties prefer stronger shrinkage
+        for a in sorted(cand_alphas, reverse=True):
+            eps_list = (float(epsilon_grid[0]),) if not np.isfinite(a) else tuple(float(e) for e in epsilon_grid)
+            for eps in eps_list:
+                sc = _score_temporal(a, eps)
+                if sc < val_mase_best - 1e-12:
+                    val_mase_best = sc
+                    best_alpha = a
+                    best_eps = eps
+    else:
+        cv_mode = "5fold_cross_topic_2021"
+        rng = np.random.default_rng(42)
+        topics = np.array(sorted(oof_m["unique_id"].unique()))
+        perm = rng.permutation(len(topics))
+        fold_map = {str(topics[idx]): int(pos % 5) for pos, idx in enumerate(perm)}
+        fold_ids = oof_m["unique_id"].map(fold_map).to_numpy(dtype=int)
+        X_all_cv = oof_m[stage2_cols].to_numpy(dtype=float)
+        u_all_cv = oof_m["u_target"].to_numpy(dtype=float)
+        yb_all = oof_m["y_pred_base"].to_numpy(dtype=float)
+        yt_all = oof_m["y_true"].to_numpy(dtype=float)
+        sc_all = oof_m["causal_scale"].to_numpy(dtype=float)
+        h_all = oof_m["h"].to_numpy(dtype=float)
+
+        def _score_kfold(alpha: float, eps: float) -> float:
+            u_oof_hat = np.zeros(len(oof_m), dtype=float)
+            for k in range(5):
+                tr_m, va_m = fold_ids != k, fold_ids == k
+                u_oof_hat[va_m] = _fit_u_hat(X_all_cv[tr_m], u_all_cv[tr_m], X_all_cv[va_m], alpha, eps)
+            y_corr = yb_all + h_all * sc_all * u_oof_hat
+            y_sim = normalize_simplex_array(y_corr)
+            return float(np.mean(np.abs(yt_all - y_sim) / sc_all))
+
+        val_mase_base = _score_kfold(float("inf"), float(epsilon_grid[0]))
+        for a in sorted(cand_alphas, reverse=True):
+            eps_list = (float(epsilon_grid[0]),) if not np.isfinite(a) else tuple(float(e) for e in epsilon_grid)
+            for eps in eps_list:
+                sc = _score_kfold(a, eps)
+                if sc < val_mase_best - 1e-12:
+                    val_mase_best = sc
+                    best_alpha = a
+                    best_eps = eps
+
+    # Final Stage-2 refit on all available causal OOF rows
+    z_test = z_panel[z_panel["origin_year"] == 2022][["unique_id"] + stage2_cols].copy()
+    te = base_test_pred[base_test_pred["window"] == "full"].copy()
+    te = te.merge(z_test, on="unique_id", how="left", validate="many_to_one")
+
+    if not np.isfinite(best_alpha):
+        u_hat_test = np.zeros(len(te), dtype=float)
+        coefs = {c: 0.0 for c in stage2_cols}
+    else:
+        reg_final = HuberRegressor(alpha=best_alpha, epsilon=best_eps, fit_intercept=False, max_iter=1000)
+        reg_final.fit(oof_m[stage2_cols].to_numpy(dtype=float), oof_m["u_target"].to_numpy(dtype=float))
+        u_hat_test = np.asarray(reg_final.predict(te[stage2_cols].to_numpy(dtype=float)), dtype=float)
+        coefs = {c: float(w) for c, w in zip(stage2_cols, reg_final.coef_)}
+
+    s_test = np.array([test_scales[("full", str(tk))] for tk in te["unique_id"].to_numpy()], dtype=float)
+    y_pred_corr_raw = te["y_pred"].to_numpy(dtype=float) + te["h"].to_numpy(dtype=float) * s_test * u_hat_test
+
+    pred_in = pd.DataFrame({
+        "window": "full",
+        "model": model_name,
+        "unique_id": te["unique_id"].astype(str).to_numpy(),
+        "topic_name": te["topic_name"].to_numpy(),
+        "subfield": te["subfield"].to_numpy(),
+        "h": te["h"].to_numpy(dtype=int),
+        "ds": te["ds"].to_numpy(dtype=int),
+        "y_true": te["y_true"].to_numpy(dtype=float),
+        "y_pred_raw": y_pred_corr_raw,
+        "y_pred": np.clip(y_pred_corr_raw, 0.0, 1.0),
+    })
+    eval_df, per_topic_df, summary_df = evaluate_predictions(
+        pred_in, panel=panel, feature_set=variant_tag, test_scales=test_scales
+    )
+    meta = {
+        "model": model_name,
+        "variant": variant_tag,
+        "cv_mode": cv_mode,
+        "n_oof_rows": int(len(oof_m)),
+        "avail_origins": avail_origins,
+        "best_alpha": float(best_alpha),
+        "best_epsilon": float(best_eps),
+        "val_mase_base": float(val_mase_base),
+        "val_mase_best": float(val_mase_best),
+        "selected_nonzero": bool(np.isfinite(best_alpha)),
+        "coefs": coefs,
+    }
+    return eval_df, per_topic_df, summary_df, meta
+
+
+def fit_predict_stage2_nonlinear(
+    oof_df: pd.DataFrame,
+    base_test_pred: pd.DataFrame,
+    panel: pd.DataFrame,
+    stage2_cols: list[str],
+    model_name: str,
+    variant_tag: str,
+    test_scales: dict[tuple[str, str], float],
+    learner: str = "rf",
+    gamma_grid: Sequence[float] = (0.0, 0.25, 0.5, 0.75, 1.0),
+    rf_depth_grid: Sequence[int] = (2, 3, 4),
+    rf_leaf_grid: Sequence[int] = (15, 30, 50),
+    allow_zero_fallback: bool = True,
+    device: str | None = None,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, dict]:
+    """Fit a causal nonlinear Stage-2 residual learner (`rf` or `tabpfn`) with shrinkage `gamma`.
+
+    Predictions `u_hat` are cross-sectionally mean-centered per origin year (matching the
+    `fit_intercept=False` fairness constraint of Stage-2 Huber-Ridge), then scaled by a causally
+    tuned shrinkage weight `gamma in [0, 1]` before simplex post-processing.
+    `tabpfn` strictly passes 292 rows per `predict()` call for GPU memory safety.
+    """
+    if learner not in ("rf", "tabpfn"):
+        raise ValueError(f"Unsupported Stage-2 nonlinear learner: {learner!r}")
+
+    dev = device or ("cuda" if torch.cuda.is_available() else "cpu")
+    z_panel = _standardize_cross_sectional(panel, stage2_cols, year_col="year")
+    z_panel = z_panel.rename(columns={"topic_key": "unique_id", "year": "origin_year"})
+
+    oof_m = oof_df[oof_df["model"] == model_name].merge(
+        z_panel, on=["unique_id", "origin_year"], how="left", validate="many_to_one"
+    )
+    oof_m = oof_m[oof_m[stage2_cols].notna().all(axis=1)].copy().reset_index(drop=True)
+    avail_origins = sorted(oof_m["origin_year"].unique().tolist())
+
+    cand_gammas = [float(g) for g in gamma_grid if (allow_zero_fallback or g > 0.0)]
+
+    def _fit_pred_raw(X_tr: np.ndarray, u_tr: np.ndarray, X_va: np.ndarray, cfg: dict) -> np.ndarray:
+        if learner == "rf":
+            reg = RandomForestRegressor(
+                n_estimators=200,
+                criterion="absolute_error",
+                max_depth=cfg["max_depth"],
+                min_samples_leaf=cfg["min_samples_leaf"],
+                random_state=42,
+                n_jobs=-1,
+            )
+            reg.fit(X_tr, u_tr)
+            pred = np.asarray(reg.predict(X_va), dtype=float)
+        else:
+            reg = _make_tabpfn_regressor({"n_estimators": 8, "output_type": "median", "device": dev}, h=1)
+            reg.fit(X_tr, u_tr)
+            pred = np.asarray(reg.predict(X_va, output_type="median"), dtype=float)
+            del reg
+            if dev == "cuda":
+                torch.cuda.empty_cache()
+            time.sleep(0.05)
+        # Cross-sectional zero-mean centering so Stage 2 cannot act as a free bias intercept
+        return pred - float(np.mean(pred))
+
+    cfg_grid = (
+        [{"max_depth": int(d), "min_samples_leaf": int(lf)} for d in rf_depth_grid for lf in rf_leaf_grid]
+        if learner == "rf"
+        else [{"n_estimators": 8, "output_type": "median"}]
+    )
+
+    best_cfg = dict(cfg_grid[0])
+    best_gamma = 0.0
+    val_mase_base = float("nan")
+    val_mase_best = float("inf")
+
+    if 2020 in avail_origins and 2021 in avail_origins:
+        cv_mode = "temporal_2020_to_2021"
+        tr_cv = oof_m[(oof_m["origin_year"] == 2020) & (oof_m["h"] == 1)].reset_index(drop=True)
+        va_blocks = [
+            oof_m[(oof_m["origin_year"] == 2021) & (oof_m["h"] == 1)].reset_index(drop=True),
+            oof_m[(oof_m["origin_year"] == 2020) & (oof_m["h"] == 2)].reset_index(drop=True),
+        ]
+        va_blocks = [b for b in va_blocks if len(b) > 0]
+        X_tr_cv = tr_cv[stage2_cols].to_numpy(dtype=float)
+        u_tr_cv = tr_cv["u_target"].to_numpy(dtype=float)
+
+        # Compute baseline validation MASE (gamma = 0)
+        base_bm = []
+        for blk in va_blocks:
+            y_sim = normalize_simplex_array(blk["y_pred_base"].to_numpy(dtype=float))
+            base_bm.append(float(np.mean(np.abs(blk["y_true"].to_numpy(dtype=float) - y_sim) / blk["causal_scale"].to_numpy(dtype=float))))
+        val_mase_base = float(np.mean(base_bm))
+        if allow_zero_fallback:
+            val_mase_best = val_mase_base
+            best_gamma = 0.0
+
+        for cfg in cfg_grid:
+            raw_preds = [_fit_pred_raw(X_tr_cv, u_tr_cv, blk[stage2_cols].to_numpy(dtype=float), cfg) for blk in va_blocks]
+            # Evaluate ascending gamma so ties prefer stronger shrinkage (smaller gamma)
+            for g in sorted(cand_gammas):
+                if g == 0.0:
+                    continue
+                b_mases = []
+                for blk, u_va in zip(va_blocks, raw_preds):
+                    y_corr = blk["y_pred_base"].to_numpy(dtype=float) + blk["h"].to_numpy(dtype=float) * blk["causal_scale"].to_numpy(dtype=float) * (g * u_va)
+                    y_sim = normalize_simplex_array(y_corr)
+                    b_mases.append(float(np.mean(np.abs(blk["y_true"].to_numpy(dtype=float) - y_sim) / blk["causal_scale"].to_numpy(dtype=float))))
+                sc = float(np.mean(b_mases))
+                if sc < val_mase_best - 1e-12:
+                    val_mase_best = sc
+                    best_gamma = g
+                    best_cfg = dict(cfg)
+    else:
+        cv_mode = "5fold_cross_topic_2021"
+        rng = np.random.default_rng(42)
+        topics = np.array(sorted(oof_m["unique_id"].unique()))
+        perm = rng.permutation(len(topics))
+        fold_map = {str(topics[idx]): int(pos % 5) for pos, idx in enumerate(perm)}
+        fold_ids = oof_m["unique_id"].map(fold_map).to_numpy(dtype=int)
+        X_all_cv = oof_m[stage2_cols].to_numpy(dtype=float)
+        u_all_cv = oof_m["u_target"].to_numpy(dtype=float)
+        yb_all = oof_m["y_pred_base"].to_numpy(dtype=float)
+        yt_all = oof_m["y_true"].to_numpy(dtype=float)
+        sc_all = oof_m["causal_scale"].to_numpy(dtype=float)
+        h_all = oof_m["h"].to_numpy(dtype=float)
+
+        y_sim_b = normalize_simplex_array(yb_all)
+        val_mase_base = float(np.mean(np.abs(yt_all - y_sim_b) / sc_all))
+        if allow_zero_fallback:
+            val_mase_best = val_mase_base
+            best_gamma = 0.0
+
+        for cfg in cfg_grid:
+            u_oof_raw = np.zeros(len(oof_m), dtype=float)
+            for k in range(5):
+                tr_m, va_m = fold_ids != k, fold_ids == k
+                u_oof_raw[va_m] = _fit_pred_raw(X_all_cv[tr_m], u_all_cv[tr_m], X_all_cv[va_m], cfg)
+            u_oof_raw = u_oof_raw - float(np.mean(u_oof_raw))
+            for g in sorted(cand_gammas):
+                if g == 0.0:
+                    continue
+                y_corr = yb_all + h_all * sc_all * (g * u_oof_raw)
+                y_sim = normalize_simplex_array(y_corr)
+                sc = float(np.mean(np.abs(yt_all - y_sim) / sc_all))
+                if sc < val_mase_best - 1e-12:
+                    val_mase_best = sc
+                    best_gamma = g
+                    best_cfg = dict(cfg)
+
+    # Final Stage-2 refit on all available causal OOF rows and single-origin test predict (292 rows)
+    z_test = z_panel[z_panel["origin_year"] == 2022][["unique_id"] + stage2_cols].sort_values("unique_id").reset_index(drop=True)
+    te = base_test_pred[base_test_pred["window"] == "full"].copy()
+
+    if best_gamma == 0.0:
+        u_map = {str(tk): 0.0 for tk in z_test["unique_id"].to_numpy()}
+    else:
+        u_292 = _fit_pred_raw(
+            oof_m[stage2_cols].to_numpy(dtype=float),
+            oof_m["u_target"].to_numpy(dtype=float),
+            z_test[stage2_cols].to_numpy(dtype=float),
+            best_cfg,
+        )
+        u_map = {str(tk): float(best_gamma * uv) for tk, uv in zip(z_test["unique_id"].to_numpy(), u_292)}
+
+    u_hat_test = np.array([u_map[str(tk)] for tk in te["unique_id"].to_numpy()], dtype=float)
+    s_test = np.array([test_scales[("full", str(tk))] for tk in te["unique_id"].to_numpy()], dtype=float)
+    y_pred_corr_raw = te["y_pred"].to_numpy(dtype=float) + te["h"].to_numpy(dtype=float) * s_test * u_hat_test
+
+    pred_in = pd.DataFrame({
+        "window": "full",
+        "model": model_name,
+        "unique_id": te["unique_id"].astype(str).to_numpy(),
+        "topic_name": te["topic_name"].to_numpy(),
+        "subfield": te["subfield"].to_numpy(),
+        "h": te["h"].to_numpy(dtype=int),
+        "ds": te["ds"].to_numpy(dtype=int),
+        "y_true": te["y_true"].to_numpy(dtype=float),
+        "y_pred_raw": y_pred_corr_raw,
+        "y_pred": np.clip(y_pred_corr_raw, 0.0, 1.0),
+    })
+    eval_df, per_topic_df, summary_df = evaluate_predictions(
+        pred_in, panel=panel, feature_set=variant_tag, test_scales=test_scales
+    )
+    meta = {
+        "model": model_name,
+        "learner": learner,
+        "variant": variant_tag,
+        "cv_mode": cv_mode,
+        "n_oof_rows": int(len(oof_m)),
+        "best_gamma": float(best_gamma),
+        "best_cfg": best_cfg,
+        "val_mase_base": float(val_mase_base),
+        "val_mase_best": float(val_mase_best),
+        "selected_nonzero": bool(best_gamma > 0.0),
+    }
+    return eval_df, per_topic_df, summary_df, meta

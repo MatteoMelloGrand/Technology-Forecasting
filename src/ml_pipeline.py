@@ -10,14 +10,14 @@ Pipeline structure:
 
 Supports all three experimental feature tiers:
   - Tier 1 (`ts_only`)  : strictly raw lagged topic shares
-  - Tier 2 (`pub_mix`, `pub_growth3`, `pub_bigplayer`, `pub_all`) : topic shares + publication covariates
+  - Tier 2 (`pub_venues`, `pub_maturity`, `pub_growth3`, `pub_bigplayer`, `pub_all`) : topic shares + publication covariates
   - Tier 3 (`ext_vars`) : topic shares + publication + external company covariates
 """
 
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Callable, Iterable
+from typing import Callable, Iterable, Sequence
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -38,18 +38,35 @@ WINDOWS = ("emerging", "established", "full")
 WINDOW_ORDER = pd.CategoricalDtype(categories=list(WINDOWS), ordered=True)
 
 # Tier 2 publication-derived feature groups (strictly from publication_features.ipynb)
-PUB_MIX_COLS: list[str] = [
+PUB_VENUES_COLS: list[str] = [
     "article_rel",
     "conference_rel",
     "preprint_rel",
+    "other_rel",
+]
+PUB_MATURITY_COLS: list[str] = [
+    "review_per_research",
     "book_rel",
     "dissertation_rel",
-    "other_rel",
-    "review_per_research",
 ]
 PUB_EXTRA_COLS: list[str] = [
     "growth3_soft",
     "bigplayer_rel",
+]
+PUB_ALL_COLS: list[str] = PUB_VENUES_COLS + PUB_MATURITY_COLS + PUB_EXTRA_COLS
+PUB_MIX_COLS: list[str] = PUB_VENUES_COLS + PUB_MATURITY_COLS  # Alias for Tier 3 compatibility
+
+# Tier 3 Swiss tech-company feature groups (from data/companies/company_features_2020_2025.parquet)
+COMP_LEVEL_COLS: list[str] = [
+    "log_cshare",
+    "over_research",
+    "log_soft_cshare",
+]
+COMP_ALL_COLS: list[str] = [
+    "log_cshare",
+    "over_research",
+    "log_soft_cshare",
+    "cshare_growth",
 ]
 
 # Model family mapping and color palette for unified benchmark figures
@@ -197,6 +214,51 @@ def attach_publication_features(
     base = panel.drop(columns=drop_existing) if drop_existing else panel
     merged = base.merge(feat[["topic_key", "year"] + out_cols], on=["topic_key", "year"], how="left", validate="one_to_one")
     return merged, out_cols
+
+
+def attach_company_features(
+    panel: pd.DataFrame,
+    comp_cols: Iterable[str] = COMP_ALL_COLS,
+    comp_path: Path | None = None,
+) -> tuple[pd.DataFrame, list[str]]:
+    """Merge point-in-time Swiss tech-company features (`2020–2025`) onto `panel`."""
+    if comp_path is None:
+        comp_path = find_project_root() / "data" / "companies" / "company_features_2020_2025.parquet"
+    cols = list(comp_cols)
+    feat = pd.read_parquet(comp_path, columns=["topic_key", "year"] + cols)
+    feat["year"] = feat["year"].astype(int)
+    feat = feat.sort_values(["topic_key", "year"]).reset_index(drop=True)
+
+    drop_existing = [c for c in cols if c in panel.columns]
+    base = panel.drop(columns=drop_existing) if drop_existing else panel
+    merged = base.merge(
+        feat[["topic_key", "year"] + cols], on=["topic_key", "year"], how="left", validate="one_to_one"
+    )
+    return merged, cols
+
+
+def attach_company_features_full_seq(
+    panel: pd.DataFrame,
+    comp_cols: Iterable[str] = COMP_LEVEL_COLS,
+    comp_path: Path | None = None,
+) -> tuple[pd.DataFrame, list[str]]:
+    """Attach company features for full-sequence (`2000–2025`) direct training with availability flag.
+
+    Each company column is z-scored cross-sectionally within every year where it is observed
+    (mean 0, std 1 across the 292 topics), missing pre-2020 (or 2020 `cshare_growth`) values
+    are filled with `0.0`, and binary `company_data_available` (`1` for year >= 2020, else `0`)
+    is appended. Zero future information is used at any year.
+    """
+    merged, cols = attach_company_features(panel, comp_cols=comp_cols, comp_path=comp_path)
+    merged = merged.copy()
+    merged["company_data_available"] = (merged["year"] >= 2020).astype(float)
+    for c in cols:
+        grp = merged.groupby("year")[c]
+        mu = grp.transform("mean")
+        sd = grp.transform("std").replace(0.0, 1.0)
+        z = (merged[c] - mu) / sd
+        merged[c] = z.fillna(0.0)
+    return merged, cols + ["company_data_available"]
 
 
 def get_regime_configs(
@@ -1165,17 +1227,16 @@ def plot_wilcoxon_pairwise_heatmap(
 
 
 def plot_tier2_feature_group_comparison(
-    summary_5col_df: pd.DataFrame,
+    summary_6col_df: pd.DataFrame,
     wilcoxon_by_group: dict[str, pd.DataFrame],
     save_path: Path,
     title: str | None = None,
 ) -> Path:
-    """Plot a 3-panel grouped Mean MASE comparison across all 5 Tier 2 feature groups.
+    """Plot a 3-panel grouped Mean MASE comparison across all 6 Tier 2 feature groups.
 
     Annotates bars with Holm-Bonferroni significance stars vs. Tier 1 (`Lagged Shares Only`):
     green = significantly better than Tier 1, red = significantly worse than Tier 1.
     """
-    # Map (window, model, feature_group) -> (sig_holm, direction) vs. Tier 1
     w_map: dict[tuple[str, str, str], tuple[str, str]] = {}
     for grp_lbl, dfw in wilcoxon_by_group.items():
         for _, r in dfw.iterrows():
@@ -1184,28 +1245,29 @@ def plot_tier2_feature_group_comparison(
     models = ["HuberRidge", "RandomForest", "TiDE", "TabPFN_v2"]
     model_labels = ["Huber-Ridge", "Random Forest", "TiDE", "TabPFN v2"]
     groups_all = [
-        ("Lagged Shares Only (3)",          "Lagged Shares Only (3)",    "#5b6d82"),
-        ("+ Venue Mix & Reviews (10)",      "+ Venue Mix & Reviews (10)", "#f2a65a"),
-        ("+ 3-Yr Growth (4)",               "+ 3-Yr Growth (4)",         "#2ca02c"),
-        ("+ Top-50 Inst. (4)",              "+ Top-50 Inst. (4)",        "#d64550"),
-        ("+ All Publication Features (12)", "+ All Pub. Features (12)",  "#7b5ea7"),
+        ("Lagged Shares Only (3)",          "Lagged Shares Only (3)",     "#5b6d82"),
+        ("+ Primary Venues (7)",            "+ Primary Venues (7)",       "#f2a65a"),
+        ("+ Synthesis & Maturity (6)",      "+ Synthesis & Maturity (6)", "#17becf"),
+        ("+ 3-Yr Growth (4)",               "+ 3-Yr Growth (4)",          "#2ca02c"),
+        ("+ Top-50 Inst. (4)",              "+ Top-50 Inst. (4)",         "#d64550"),
+        ("+ All Publication Features (12)", "+ All Pub. Features (12)",   "#7b5ea7"),
     ]
     regime_specs = [
-        ("emerging",    "Emerging (2008–2010, n=292)",    groups_all[:3], (1.20, 1.54)),
-        ("established", "Established (2017–2019, n=292)", groups_all,     (1.80, 2.26)),
-        ("full",        "Full (2023–2025, n=292)",        groups_all,     (2.35, 3.22)),
+        ("emerging",    "Emerging (2008–2010, n=292)",    groups_all[:4], (1.20, 1.54)),
+        ("established", "Established (2017–2019, n=292)", groups_all,     (1.80, 2.28)),
+        ("full",        "Full (2023–2025, n=292)",        groups_all,     (2.35, 3.24)),
     ]
 
     fig, axes = plt.subplots(
-        1, 3, figsize=(21.5, 6.4), constrained_layout=True, gridspec_kw={"width_ratios": [1.0, 1.42, 1.42]}
+        1, 3, figsize=(23.5, 6.5), constrained_layout=True, gridspec_kw={"width_ratios": [1.0, 1.46, 1.46]}
     )
 
     for ax, (w, rtitle, grps, ylim) in zip(axes, regime_specs):
-        sub = summary_5col_df[summary_5col_df["window"] == w]
+        sub = summary_6col_df[summary_6col_df["window"] == w]
         naive_val = float(sub[sub["model"] == "Naive"]["mase_mean"].iloc[0])
         n_g = len(grps)
-        x = np.arange(len(models)) * 1.12
-        width = 0.86 / n_g
+        x = np.arange(len(models)) * (1.26 if n_g == 6 else 1.14)
+        width = 0.96 / n_g
 
         ax.axhline(naive_val, color="#222222", linestyle="--", linewidth=1.35, zorder=2)
 
@@ -1216,7 +1278,7 @@ def plot_tier2_feature_group_comparison(
                 vals.append(float(row["mase_mean"].iloc[0]) if len(row) else np.nan)
             offs = x + (gi - (n_g - 1) / 2.0) * width
             ax.bar(
-                offs, vals, width=width * 0.90, color=col, edgecolor="#333333",
+                offs, vals, width=width * 0.88, color=col, edgecolor="#333333",
                 linewidth=0.5, alpha=0.90, zorder=3, label=g_short if w == "established" else None,
             )
 
@@ -1234,31 +1296,31 @@ def plot_tier2_feature_group_comparison(
                     fw = "normal"
                 ax.text(
                     xi, val + (ylim[1] - ylim[0]) * 0.012, lbl,
-                    ha="center", va="bottom", fontsize=6.6, fontweight=fw, color=tcol, zorder=5,
+                    ha="center", va="bottom", fontsize=6.0 if n_g == 6 else 6.6, fontweight=fw, color=tcol, zorder=5,
                 )
 
         if w == "full":
             ax.text(
-                x[0] - 0.48, naive_val - (ylim[1] - ylim[0]) * 0.015, f"Naive = {naive_val:.3f}",
-                ha="left", va="top", fontsize=8.3, fontweight="bold", color="#222222",
-                bbox=dict(facecolor="white", alpha=0.85, edgecolor="none", pad=1.2),
+                x[0] - 0.56, naive_val - (ylim[1] - ylim[0]) * 0.015, f"Naive = {naive_val:.3f}",
+                ha="left", va="top", fontsize=8.4, fontweight="bold", color="#222222",
+                bbox=dict(facecolor="white", alpha=0.88, edgecolor="none", pad=1.2),
             )
         elif w == "established":
             ax.text(
-                x[0] - 0.48, naive_val + (ylim[1] - ylim[0]) * 0.015, f"Naive = {naive_val:.3f}",
-                ha="left", va="bottom", fontsize=8.3, fontweight="bold", color="#222222",
-                bbox=dict(facecolor="white", alpha=0.85, edgecolor="none", pad=1.2),
+                x[0] - 0.56, naive_val + (ylim[1] - ylim[0]) * 0.015, f"Naive = {naive_val:.3f}",
+                ha="left", va="bottom", fontsize=8.4, fontweight="bold", color="#222222",
+                bbox=dict(facecolor="white", alpha=0.88, edgecolor="none", pad=1.2),
             )
         else:
             ax.text(
-                x[-1] + 0.42, naive_val + (ylim[1] - ylim[0]) * 0.015, f"Naive = {naive_val:.3f}",
-                ha="right", va="bottom", fontsize=8.3, fontweight="bold", color="#222222",
-                bbox=dict(facecolor="white", alpha=0.85, edgecolor="none", pad=1.2),
+                x[-1] + 0.52, ylim[1] - (ylim[1] - ylim[0]) * 0.08, f"--- Naive = {naive_val:.3f}",
+                ha="right", va="top", fontsize=8.6, fontweight="bold", color="#222222",
+                bbox=dict(facecolor="white", alpha=0.92, edgecolor="#cccccc", linewidth=0.6, pad=2.2),
             )
 
         ax.set_xticks(x)
         ax.set_xticklabels(model_labels, fontsize=9.8, fontweight="bold")
-        ax.set_xlim(x[0] - 0.56, x[-1] + 0.56)
+        ax.set_xlim(x[0] - 0.62, x[-1] + 0.62)
         ax.set_ylim(*ylim)
         ax.set_ylabel("Mean MASE (lower is better)", fontsize=9.8)
         ax.set_title(rtitle, fontsize=11.5, fontweight="bold", pad=8)
@@ -1267,7 +1329,7 @@ def plot_tier2_feature_group_comparison(
         ax.spines["right"].set_visible(False)
 
     handles, labels = axes[1].get_legend_handles_labels()
-    fig.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.5, 1.07), ncol=5, frameon=False, fontsize=9.5)
+    fig.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.5, 1.07), ncol=6, frameon=False, fontsize=9.3)
     fig.suptitle(
         title or (
             "Tier 2 Feature-Group Comparison — Mean MASE Across All 292 CS Topics\n"
@@ -1287,61 +1349,82 @@ def plot_permutation_importance_dotplot(
     perm_df: pd.DataFrame,
     save_path: Path,
     windows: Iterable[str] = ("established", "full"),
+    show_sd_bars: bool = True,
     title: str | None = None,
 ) -> Path:
-    """Plot a 2-panel cross-model permutation importance dotplot with 4-model median bars."""
+    """Plot a 2-panel cross-model permutation importance dotplot with 4-model median bars and ±1 SD whiskers."""
     df_p = perm_df[~perm_df["feature"].str.startswith("y_lag")].copy()
+    feat_group_tag = {
+        "article_rel":         "[Venues]",
+        "conference_rel":      "[Venues]",
+        "preprint_rel":        "[Venues]",
+        "other_rel":           "[Venues]",
+        "review_per_research": "[Maturity]",
+        "book_rel":            "[Maturity]",
+        "dissertation_rel":    "[Maturity]",
+        "growth3_soft":        "[Growth]",
+        "bigplayer_rel":       "[Top-50]",
+    }
     model_styles = {
-        "HuberRidge":   ("Huber-Ridge",   "#fd8d3c", "D", 65),
-        "RandomForest": ("Random Forest", "#41ab5d", "s", 65),
-        "TiDE":         ("TiDE",          "#d62728", "o", 70),
-        "TabPFN_v2":    ("TabPFN v2",     "#9467bd", "^", 75),
+        "HuberRidge":   ("Huber-Ridge",   "#fd8d3c", "D", 6.2),
+        "RandomForest": ("Random Forest", "#41ab5d", "s", 6.2),
+        "TiDE":         ("TiDE",          "#d62728", "o", 6.5),
+        "TabPFN_v2":    ("TabPFN v2",     "#9467bd", "^", 6.8),
     }
     regime_titles = {
         "emerging": "Emerging (2008–2010, n=292)",
         "established": "Established (2017–2019, n=292)",
         "full": "Full (2023–2025, n=292)",
     }
+    has_std = show_sd_bars and ("perm_mase_std" in df_p.columns)
     use_windows = list(windows)
-    fig, axes = plt.subplots(1, len(use_windows), figsize=(8.25 * len(use_windows), 6.2), constrained_layout=True)
+    fig, axes = plt.subplots(1, len(use_windows), figsize=(8.6 * len(use_windows), 6.5), constrained_layout=True)
     axes = np.atleast_1d(axes)
 
     for idx_w, (ax, w) in enumerate(zip(axes, use_windows)):
         sub = df_p[df_p["window"] == w]
         piv = sub.pivot(index="feature", columns="model", values="perm_mase_mean")
+        piv_sd = sub.pivot(index="feature", columns="model", values="perm_mase_std") if has_std else None
         order = piv.median(axis=1).sort_values(ascending=True).index.tolist()
         piv = piv.reindex(order)
+        if piv_sd is not None:
+            piv_sd = piv_sd.reindex(order)
         y_pos = np.arange(len(order))
 
         med_vals = piv.median(axis=1).to_numpy()
         bar_cols = ["#b8e0b8" if v > 0 else "#f4b8b8" for v in med_vals]
         ax.barh(
-            y_pos, med_vals, height=0.52, color=bar_cols, alpha=0.68,
+            y_pos, med_vals, height=0.58, color=bar_cols, alpha=0.58,
             edgecolor="#555555", linewidth=0.6, zorder=2,
             label="4-Model Median" if idx_w == 0 else None,
         )
         ax.axvline(0.0, color="#222222", linestyle="--", linewidth=1.25, zorder=1)
 
         present_models = [m for m in model_styles if m in piv.columns]
-        for m_key in present_models:
-            m_lbl, col, mk, sz = model_styles[m_key]
-            ax.scatter(
-                piv[m_key].to_numpy(), y_pos, color=col, marker=mk, s=sz,
-                edgecolor="#222222", linewidth=0.65, zorder=4,
-                label=m_lbl if idx_w == 0 else None,
+        n_m = len(present_models)
+        y_offsets = np.linspace(-0.18, 0.18, n_m) if n_m > 1 else np.array([0.0])
+
+        for m_key, y_off in zip(present_models, y_offsets):
+            m_lbl, col, mk, msz = model_styles[m_key]
+            x_vals = piv[m_key].to_numpy(dtype=float)
+            x_errs = piv_sd[m_key].to_numpy(dtype=float) if piv_sd is not None else None
+            ax.errorbar(
+                x_vals, y_pos + y_off, xerr=x_errs, fmt=mk,
+                color=col, ecolor=col, elinewidth=1.15, capsize=2.2, capthick=1.0,
+                markersize=msz, markeredgecolor="#222222", markeredgewidth=0.65,
+                alpha=0.92, zorder=4, label=m_lbl if idx_w == 0 else None,
             )
 
         xmin, xmax = ax.get_xlim()
         span = xmax - xmin
         ax.set_xlim(xmin - span * 0.04, xmax + span * 0.16)
-        n_m = len(present_models)
         for yi, feat_name in enumerate(order):
             k_pos = int((piv.loc[feat_name, present_models] > 0).sum())
             tcol = "#1b7837" if k_pos == n_m else ("#b2182b" if k_pos <= 1 else "#444444")
             ax.text(xmax + span * 0.03, yi, f"{k_pos}/{n_m} +", va="center", ha="left", fontsize=9.0, fontweight="bold", color=tcol)
 
         ax.set_yticks(y_pos)
-        ax.set_yticklabels(order, fontsize=10.0)
+        ax.set_yticklabels([f"{f}  {feat_group_tag.get(f, '')}" for f in order], fontsize=9.6)
         ax.set_xlabel("Permutation Δ Mean MASE (+ = useful signal, − = hurts forecast)", fontsize=9.6)
         ax.set_title(regime_titles.get(w, w), fontsize=11.5, fontweight="bold", pad=8)
         ax.grid(axis="x", alpha=0.3, zorder=0)
@@ -1350,12 +1433,13 @@ def plot_permutation_importance_dotplot(
 
     handles, labels = axes[0].get_legend_handles_labels()
     fig.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.5, 1.06), ncol=len(labels), frameon=False, fontsize=9.5)
+    sd_note = " ± 1 SD across repeats" if has_std else ""
     fig.suptitle(
         title or (
-            "4-Model Permutation Importance — Publication Features Only (`pub_all`, 9 Covariates)\n"
-            "(Bars = 4-Model Median; Markers = Individual Models; Right Labels = Models with Positive Signal)"
+            "4-Model Permutation Importance — Publication Features Tagged by Group (`pub_all`, 9 Covariates)\n"
+            f"(Bars = 4-Model Median; Markers = Individual Models{sd_note}; Right Labels = Models with Positive Signal)"
         ),
-        fontsize=12.4, fontweight="bold", y=1.13,
+        fontsize=12.2, fontweight="bold", y=1.13,
     )
     save_path = Path(save_path)
     save_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1409,6 +1493,320 @@ def plot_permutation_importance_heatmap(
             "Green (> 0): shuffling worsens MASE (useful signal)  |  Red (< 0): shuffling improves MASE (hurts forecast)"
         ),
         fontsize=12.4, fontweight="bold",
+    )
+    save_path = Path(save_path)
+    save_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(save_path, dpi=180, bbox_inches="tight")
+    plt.close(fig)
+    return save_path
+
+
+def plot_tier3_residual_comparison(
+    summary_df: pd.DataFrame,
+    wilcoxon_vs_base: pd.DataFrame,
+    naive_mase: float,
+    save_path: Path,
+    base_tiers: Iterable[str] = ("ts_only", "pub_mix", "pub_growth3"),
+    title: str | None = None,
+) -> Path:
+    """Plot grouped `full` (2023–2025) Mean MASE comparing Base vs. 2-Stage Residual models.
+
+    Annotates bars with Holm-Bonferroni significance stars vs. each panel's Stage-1 base tier.
+    """
+    tier_titles = {
+        "ts_only": "Base: Tier 1 (`ts_only`)",
+        "pub_mix": "Base: Tier 2 (`pub_mix`)",
+        "pub_growth3": "Base: Tier 2 (`pub_growth3`)",
+    }
+    models = ["HuberRidge", "RandomForest", "TiDE", "TabPFN_v2"]
+    model_labels = ["Huber-Ridge", "Random Forest", "TiDE", "TabPFN v2"]
+
+    w_map: dict[tuple[str, str, str], tuple[str, str]] = {}
+    if wilcoxon_vs_base is not None and len(wilcoxon_vs_base):
+        for _, r in wilcoxon_vs_base.iterrows():
+            w_map[(str(r["base_tier"]), str(r["variant"]), str(r["model"]))] = (
+                str(r["sig_holm"]),
+                str(r["direction"]),
+            )
+
+    variant_palette = {
+        "Base (Stage 1)":            "#5b6d82",
+        "+ Companies: Levels (3)":   "#2ca02c",
+        "+ Companies: All (4)":      "#1f77b4",
+        "+ Pub Control: Growth3":    "#f2a65a",
+        "+ Pub Control: Mix (7)":    "#9467bd",
+    }
+
+    use_bases = [b for b in base_tiers if b in set(summary_df["base_tier"])]
+    bar_counts = [
+        max(1, len([v for v in variant_palette if v in set(summary_df[summary_df["base_tier"] == bt]["variant"])]))
+        for bt in use_bases
+    ]
+    width_ratios = [max(1.0, c / 3.0) for c in bar_counts]
+    fig, axes = plt.subplots(
+        1, len(use_bases),
+        figsize=(21.5, 6.0) if len(use_bases) == 3 else (7.5 * len(use_bases), 6.0),
+        constrained_layout=True,
+        gridspec_kw={"width_ratios": width_ratios},
+    )
+    axes = np.atleast_1d(axes)
+
+    for idx_b, (ax, bt) in enumerate(zip(axes, use_bases)):
+        sub = summary_df[summary_df["base_tier"] == bt]
+        present_vars = [v for v in variant_palette if v in set(sub["variant"])]
+        n_v = len(present_vars)
+        x = np.arange(len(models)) * (1.22 if n_v >= 5 else 1.12)
+        width = 0.92 / max(n_v, 1)
+
+        vals_all = sub[sub["model"].isin(models)]["mase_mean"].to_numpy(dtype=float)
+        ymin = max(2.20, float(np.nanmin(np.append(vals_all, naive_mase))) - 0.14)
+        ymax = float(np.nanmax(np.append(vals_all, naive_mase))) + 0.16
+
+        ax.axhline(naive_mase, color="#222222", linestyle="--", linewidth=1.35, zorder=2)
+
+        for vi, var_lbl in enumerate(present_vars):
+            col = variant_palette[var_lbl]
+            vals = []
+            for m in models:
+                r = sub[(sub["model"] == m) & (sub["variant"] == var_lbl)]
+                vals.append(float(r["mase_mean"].iloc[0]) if len(r) else np.nan)
+            offs = x + (vi - (n_v - 1) / 2.0) * width
+            ax.bar(
+                offs, vals, width=width * 0.88, color=col, edgecolor="#333333",
+                linewidth=0.55, alpha=0.90, zorder=3,
+                label=var_lbl if idx_b == 0 else None,
+            )
+            for xi, m, val in zip(offs, models, vals):
+                if np.isnan(val):
+                    continue
+                star, direction = w_map.get((bt, var_lbl, m), ("ns", "Tie"))
+                if star != "ns" and var_lbl != "Base (Stage 1)":
+                    lbl = f"{val:.3f}\n{star}"
+                    tcol = "#1b7837" if direction == "Improved" else "#b2182b"
+                    fw = "bold"
+                else:
+                    lbl = f"{val:.3f}"
+                    tcol = "#222222"
+                    fw = "normal"
+                ax.text(
+                    xi, val + (ymax - ymin) * 0.015, lbl,
+                    ha="center", va="bottom", fontsize=6.4 if n_v >= 5 else 7.2, fontweight=fw, color=tcol, zorder=5,
+                )
+
+        ax.text(
+            x[0] - 0.48, naive_mase - (ymax - ymin) * 0.02, f"Naive = {naive_mase:.3f}",
+            ha="left", va="top", fontsize=8.3, fontweight="bold", color="#222222",
+            bbox=dict(facecolor="white", alpha=0.85, edgecolor="none", pad=1.2),
+        )
+        ax.set_xticks(x)
+        ax.set_xticklabels(model_labels, fontsize=9.6, fontweight="bold")
+        ax.set_xlim(x[0] - 0.56, x[-1] + 0.56)
+        ax.set_ylim(ymin, ymax)
+        ax.set_ylabel("Mean MASE (lower is better)", fontsize=9.8)
+        ax.set_title(tier_titles.get(bt, bt), fontsize=11.3, fontweight="bold", pad=8)
+        ax.grid(axis="y", alpha=0.3, zorder=0)
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+
+    # Collect legend entries across all axes so variants present only on panel 0 still appear
+    seen_lbls: dict[str, object] = {}
+    for ax in axes:
+        for h, l in zip(*ax.get_legend_handles_labels()):
+            seen_lbls.setdefault(l, h)
+    fig.legend(
+        list(seen_lbls.values()), list(seen_lbls.keys()),
+        loc="upper center", bbox_to_anchor=(0.5, 1.07), ncol=min(len(seen_lbls), 5),
+        frameon=False, fontsize=9.4,
+    )
+    fig.suptitle(
+        title or (
+            "Tier 3 (2-Stage Huber-Ridge Residual Correction) — Full Regime (2023–2025, All 292 CS Topics)\n"
+            "(Stars vs. Stage-1 Base via Paired Wilcoxon Signed-Rank Test, Holm–Bonferroni: "
+            "† p<0.10, * p<0.05, ** p<0.01, *** p<0.001; green=better, red=worse)"
+        ),
+        fontsize=12.2, fontweight="bold", y=1.14,
+    )
+    save_path = Path(save_path)
+    save_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(save_path, dpi=180, bbox_inches="tight")
+    plt.close(fig)
+    return save_path
+
+
+def plot_tier3_horizon_and_coefs(
+    horizon_df: pd.DataFrame,
+    coef_df: pd.DataFrame,
+    save_path: Path,
+    base_tier: str = "ts_only",
+    title: str | None = None,
+) -> Path:
+    """Plot per-horizon (h=1,2,3) Mean MASE delta and Stage-2 standardized Huber-Ridge coefficients."""
+    models = ["HuberRidge", "RandomForest", "TiDE", "TabPFN_v2"]
+    model_labels = {
+        "HuberRidge": "Huber-Ridge",
+        "RandomForest": "Random Forest",
+        "TiDE": "TiDE",
+        "TabPFN_v2": "TabPFN v2",
+    }
+    model_colors = {
+        "HuberRidge": "#fd8d3c",
+        "RandomForest": "#41ab5d",
+        "TiDE": "#d62728",
+        "TabPFN_v2": "#9467bd",
+    }
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(15.5, 5.6), constrained_layout=True)
+
+    # Left panel: Δ Mean MASE (Tier 3 - Base) by forecast horizon h=1 (2023), h=2 (2024), h=3 (2025)
+    sub_h = horizon_df[horizon_df["base_tier"] == base_tier]
+    h_vals = [1, 2, 3]
+    x = np.arange(len(h_vals))
+    w = 0.18
+    ax1.axhline(0.0, color="#222222", linestyle="--", linewidth=1.2, zorder=1)
+    for mi, m in enumerate(models):
+        sm = sub_h[sub_h["model"] == m].set_index("h")
+        deltas = [float(sm.loc[h, "delta_mase"]) if h in sm.index else np.nan for h in h_vals]
+        offs = x + (mi - 1.5) * w
+        ax1.bar(
+            offs, deltas, width=w * 0.9, color=model_colors[m], edgecolor="#333333",
+            linewidth=0.55, alpha=0.90, label=model_labels[m], zorder=3,
+        )
+        for xi, dv in zip(offs, deltas):
+            if np.isnan(dv):
+                continue
+            va = "bottom" if dv >= 0 else "top"
+            pad = 0.002 if dv >= 0 else -0.002
+            ax1.text(xi, dv + pad, f"{dv:+.3f}", ha="center", va=va, fontsize=7.5, fontweight="bold")
+    ax1.set_xticks(x)
+    ax1.set_xticklabels(["h=1 (2023)", "h=2 (2024)", "h=3 (2025)"], fontsize=10.0, fontweight="bold")
+    ax1.set_ylabel("Δ Mean MASE (Tier 3 − Base; negative = improved)", fontsize=9.6)
+    ax1.set_title("Per-Horizon Impact (`comp_levels`, 3 feats)", fontsize=11.3, fontweight="bold", pad=8)
+    ax1.grid(axis="y", alpha=0.3, zorder=0)
+    ax1.spines["top"].set_visible(False)
+    ax1.spines["right"].set_visible(False)
+    ax1.legend(frameon=False, fontsize=9.0, loc="best")
+
+    # Right panel: Stage-2 standardized Huber-Ridge coefficients across the 4 Stage-1 backbones
+    sub_c = coef_df[coef_df["base_tier"] == base_tier]
+    feats = [f for f in COMP_ALL_COLS if f in set(sub_c["feature"])]
+    y = np.arange(len(feats))
+    bh = 0.18
+    ax2.axvline(0.0, color="#222222", linestyle="--", linewidth=1.2, zorder=1)
+    for mi, m in enumerate(models):
+        sm = sub_c[sub_c["model"] == m].set_index("feature")
+        cvals = [float(sm.loc[f, "coef"]) if f in sm.index else np.nan for f in feats]
+        offs = y + (mi - 1.5) * bh
+        ax2.barh(
+            offs, cvals, height=bh * 0.9, color=model_colors[m], edgecolor="#333333",
+            linewidth=0.55, alpha=0.90, label=model_labels[m], zorder=3,
+        )
+    ax2.set_yticks(y)
+    ax2.set_yticklabels(feats, fontsize=10.0)
+    ax2.set_xlabel("Standardized Huber-Ridge Coef (MASE-units / yr per 1 SD)", fontsize=9.5)
+    ax2.set_title("Stage-2 Residual Weights (`fit_intercept=False`)", fontsize=11.3, fontweight="bold", pad=8)
+    ax2.grid(axis="x", alpha=0.3, zorder=0)
+    ax2.spines["top"].set_visible(False)
+    ax2.spines["right"].set_visible(False)
+
+    fig.suptitle(
+        title or f"Tier 3 Diagnostics on Base `{base_tier}` — Per-Horizon Effect & Stage-2 Company Weights",
+        fontsize=12.4, fontweight="bold", y=1.04,
+    )
+    save_path = Path(save_path)
+    save_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(save_path, dpi=180, bbox_inches="tight")
+    plt.close(fig)
+    return save_path
+
+
+def plot_tier3_method_comparison(
+    comp_df: pd.DataFrame,
+    wilcoxon_df: pd.DataFrame,
+    naive_mase: float,
+    save_path: Path,
+    method_order: Sequence[str] | None = None,
+    title: str | None = None,
+) -> Path:
+    """Plot a single-panel head-to-head comparison of Tier 3 modeling strategies on `ts_only` (`full`).
+
+    Compares Base Tier 1 (`ts_only`), 2-Stage Linear (Huber-Ridge), 2-Stage Nonlinear (Shallow RF, TabPFN),
+    and Direct Full-Sequence Joint Training with `company_data_available` indicator.
+    """
+    models = ["HuberRidge", "RandomForest", "TiDE", "TabPFN_v2"]
+    model_labels = ["Huber-Ridge", "Random Forest", "TiDE", "TabPFN v2"]
+    palette = {
+        "Base: Tier 1 (ts_only)":             "#5b6d82",
+        "2-Stage Ridge (Levels 3)":           "#2ca02c",
+        "2-Stage Shallow RF (Levels 3)":      "#17becf",
+        "2-Stage TabPFN v2 (Levels 3)":       "#9467bd",
+        "Direct Full-Seq + Flag (Levels 3)":  "#fd8d3c",
+        "Direct Full-Seq + Flag (All 4)":     "#d64550",
+    }
+    methods = list(method_order) if method_order is not None else [m for m in palette if m in set(comp_df["method"])]
+    w_map = {}
+    if wilcoxon_df is not None and len(wilcoxon_df):
+        for _, r in wilcoxon_df.iterrows():
+            w_map[(str(r["method"]), str(r["model"]))] = (str(r["sig_holm"]), str(r["direction"]))
+
+    fig, ax = plt.subplots(figsize=(15.5, 6.0), constrained_layout=True)
+    n_m = len(methods)
+    x = np.arange(len(models)) * 1.25
+    width = 0.96 / max(n_m, 1)
+
+    vals_all = comp_df[comp_df["model"].isin(models)]["mase_mean"].to_numpy(dtype=float)
+    ymin = max(2.25, float(np.nanmin(np.append(vals_all, naive_mase))) - 0.12)
+    ymax = float(np.nanmax(np.append(vals_all, naive_mase))) + 0.16
+
+    ax.axhline(naive_mase, color="#222222", linestyle="--", linewidth=1.35, zorder=2)
+
+    for mi, m_lbl in enumerate(methods):
+        col = palette.get(m_lbl, "#888888")
+        vals = []
+        for m in models:
+            r = comp_df[(comp_df["model"] == m) & (comp_df["method"] == m_lbl)]
+            vals.append(float(r["mase_mean"].iloc[0]) if len(r) else np.nan)
+        offs = x + (mi - (n_m - 1) / 2.0) * width
+        ax.bar(
+            offs, vals, width=width * 0.88, color=col, edgecolor="#333333",
+            linewidth=0.55, alpha=0.90, zorder=3, label=m_lbl,
+        )
+        for xi, m, val in zip(offs, models, vals):
+            if np.isnan(val):
+                continue
+            star, direction = w_map.get((m_lbl, m), ("ns", "Tie"))
+            if star != "ns" and m_lbl != "Base: Tier 1 (ts_only)":
+                lbl = f"{val:.3f}\n{star}"
+                tcol = "#1b7837" if direction == "Improved" else "#b2182b"
+                fw = "bold"
+            else:
+                lbl = f"{val:.3f}"
+                tcol = "#222222"
+                fw = "normal"
+            ax.text(
+                xi, val + (ymax - ymin) * 0.015, lbl,
+                ha="center", va="bottom", fontsize=7.0, fontweight=fw, color=tcol, zorder=5,
+            )
+
+    ax.text(
+        x[0] - 0.56, naive_mase - (ymax - ymin) * 0.018, f"Naive = {naive_mase:.3f}",
+        ha="left", va="top", fontsize=8.8, fontweight="bold", color="#222222",
+        bbox=dict(facecolor="white", alpha=0.88, edgecolor="none", pad=1.4),
+    )
+    ax.set_xticks(x)
+    ax.set_xticklabels(model_labels, fontsize=10.5, fontweight="bold")
+    ax.set_xlim(x[0] - 0.62, x[-1] + 0.62)
+    ax.set_ylim(ymin, ymax)
+    ax.set_ylabel("Mean MASE (lower is better)", fontsize=10.2)
+    ax.grid(axis="y", alpha=0.3, zorder=0)
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+    ax.legend(loc="upper center", bbox_to_anchor=(0.5, 1.12), ncol=3, frameon=False, fontsize=9.4)
+    fig.suptitle(
+        title or (
+            "Tier 3 Strategy Comparison on `ts_only` Base — Full Regime (2023–2025, All 292 CS Topics)\n"
+            "(2-Stage Linear vs. 2-Stage Nonlinear vs. Direct Full-Sequence + Indicator Flag; Stars vs. Tier 1 `ts_only`)"
+        ),
+        fontsize=12.2, fontweight="bold", y=1.10,
     )
     save_path = Path(save_path)
     save_path.parent.mkdir(parents=True, exist_ok=True)
