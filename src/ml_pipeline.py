@@ -5,8 +5,8 @@ Pipeline structure:
   2. Panel Construction      : leading-zero trimming, raw lags (y_lag0..2), direct targets
   3. Causal MASE & CV Folds  : strictly causal in-sample scales & zero-leakage temporal CV
   4. Simplex & Evaluation    : non-negativity clipping + sum-to-1 normalization, MASE/RMSE/MAPE
-  5. Statistical Testing     : paired Wilcoxon signed-rank tests with Holm-Bonferroni correction
-  6. Visualizations          : diagnostics, Mean MASE charts, Wilcoxon heatmaps, Tier 2 & permutation plots
+  5. Descriptive Comparisons : paired Mean/Median ΔMASE, Win Rate %, and Subfield Consistency (zero independence assumptions)
+  6. Visualizations          : diagnostics, Mean MASE charts, Tier 2/3 feature-group & permutation plots
 
 Supports all three experimental feature tiers:
   - Tier 1 (`ts_only`)  : strictly raw lagged topic shares
@@ -22,9 +22,7 @@ from typing import Callable, Iterable, Sequence
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-from matplotlib.colors import ListedColormap
 from matplotlib.patches import Patch
-from scipy.stats import rankdata, wilcoxon
 
 
 # =====================================================================
@@ -69,7 +67,7 @@ COMP_ALL_COLS: list[str] = [
     "cshare_growth",
 ]
 
-# Model family mapping and color palette for unified benchmark figures
+# Model family mapping and color palette for unified benchmark figures (8 Tier 1 models; 4 global ML models across Tiers 1–3)
 FAMILY_MAP: dict[str, str] = {
     "Naive": "Baseline",
     "AutoETS": "Statistical",
@@ -77,11 +75,8 @@ FAMILY_MAP: dict[str, str] = {
     "ARIMA": "Statistical",
     "HuberRidge": "Linear (Huber)",
     "RandomForest": "Tree (L1)",
-    "XGBoost": "Tree (L1)",
-    "LightGBM": "Tree (L1)",
     "TiDE": "Neural (Direct)",
     "TabPFN_v2": "Tabular FM",
-    "Chronos3_Base": "TS FM",
 }
 
 FAMILY_COLORS: dict[str, str] = {
@@ -91,7 +86,6 @@ FAMILY_COLORS: dict[str, str] = {
     "Tree (L1)": "#41ab5d",
     "Neural (Direct)": "#d62728",
     "Tabular FM": "#9467bd",
-    "TS FM": "#17becf",
 }
 
 # Strictly causal inner temporal backtesting folds inside each regime's training window.
@@ -743,237 +737,135 @@ def plot_model_diagnostics(
 
 
 # =====================================================================
-# Formal Statistical Testing: Paired Wilcoxon Signed-Rank Test Suite
+# 5. Descriptive Paired Comparisons (Zero Independence Assumptions)
 # =====================================================================
+# Note: Formal cross-sectional hypothesis tests (e.g., paired Wilcoxon signed-rank)
+# are intentionally omitted because compositional simplex coherence (sum_i y_{i,t} = 1)
+# and shared calendar forecast years induce cross-topic error dependence, while h=3
+# forecast years is too short for temporal Diebold-Mariano asymptotics. Instead, we
+# report paired Mean/Median ΔMASE, topic-level Win Rate %, and Subfield Consistency.
 
-def _holm_bonferroni(pvals: np.ndarray) -> np.ndarray:
-    """Step-down Holm-Bonferroni adjusted p-values (exact, NaN-safe)."""
-    p = np.asarray(pvals, dtype=float)
-    out = np.full_like(p, np.nan, dtype=float)
-    valid = np.isfinite(p)
-    m = int(valid.sum())
-    if m == 0:
-        return out
-    pv = p[valid]
-    order = np.argsort(pv)
-    adj = np.empty(m, dtype=float)
-    running_max = 0.0
-    for rank, idx in enumerate(order):
-        val = min(1.0, pv[idx] * (m - rank))
-        running_max = max(running_max, val)
-        adj[idx] = running_max
-    out[valid] = adj
-    return out
-
-
-def _sig_stars(p: float, alpha: float = 0.05) -> str:
-    if not np.isfinite(p):
-        return "—"
-    if p < 0.001:
-        return "***"
-    if p < 0.01:
-        return "**"
-    if p < 0.05:
-        return "*"
-    if alpha >= 0.10 and p < 0.10:
-        return "†"
-    return "ns"
-
-
-def _paired_wilcoxon_stats(a: np.ndarray, b: np.ndarray) -> dict[str, float]:
-    """Two-sided paired Wilcoxon signed-rank stats for `diff = a - b` (negative => a better than b)."""
-    diff = np.asarray(a, dtype=float) - np.asarray(b, dtype=float)
+def _paired_descriptive_stats(
+    a: np.ndarray,
+    b: np.ndarray,
+    subfields: np.ndarray | None = None,
+) -> dict[str, float | int]:
+    """Paired descriptive metrics for `diff = a - b` (negative => `a` has lower error than `b`)."""
+    a_arr = np.asarray(a, dtype=float)
+    b_arr = np.asarray(b, dtype=float)
+    diff = a_arr - b_arr
     valid = np.isfinite(diff)
-    diff = diff[valid]
-    n = int(len(diff))
+    diff_v = diff[valid]
+    n = int(len(diff_v))
     if n == 0:
         return {
             "n_topics": 0,
             "mean_diff": np.nan,
             "median_diff": np.nan,
             "win_rate_pct": np.nan,
-            "wilcoxon_stat": np.nan,
-            "p_raw": np.nan,
+            "subfields_improved": 0,
+            "n_subfields": 0,
         }
-    nz = diff[diff != 0.0]
-    if len(nz) == 0:
-        stat, pval, r_rb = 0.0, 1.0, 0.0
-    else:
-        res = wilcoxon(nz, alternative="two-sided", method="auto")
-        stat, pval = float(res.statistic), float(res.pvalue)
-        ranks = rankdata(np.abs(nz))
-        w_neg = float(ranks[nz < 0.0].sum())
-        w_pos = float(ranks[nz > 0.0].sum())
-        r_rb = (w_neg - w_pos) / (w_neg + w_pos)  # > 0 => model a has lower error than b
+    sf_imp, n_sf = 0, 0
+    if subfields is not None:
+        sf_df = pd.DataFrame({"sf": np.asarray(subfields)[valid], "d": diff_v})
+        sf_means = sf_df.groupby("sf")["d"].mean()
+        n_sf = int(len(sf_means))
+        sf_imp = int((sf_means < 0.0).sum())
     return {
         "n_topics": n,
-        "mean_diff": float(np.mean(diff)),
-        "median_diff": float(np.median(diff)),
-        "win_rate_pct": float(100.0 * np.mean(diff < 0.0)),
-        "rank_biserial": float(r_rb),
-        "wilcoxon_stat": stat,
-        "p_raw": pval,
+        "mean_diff": float(np.mean(diff_v)),
+        "median_diff": float(np.median(diff_v)),
+        "win_rate_pct": float(100.0 * np.mean(diff_v < 0.0)),
+        "subfields_improved": sf_imp,
+        "n_subfields": n_sf,
     }
 
 
-def wilcoxon_vs_reference(
+def compare_vs_reference(
     per_topic_df: pd.DataFrame,
     ref_model: str = "Naive",
     metric: str = "mase",
     windows: Iterable[str] = WINDOWS,
-    alpha: float = 0.05,
 ) -> pd.DataFrame:
-    """Paired two-sided Wilcoxon signed-rank test of every model against `ref_model` per regime.
-
-    Negative `median_diff` / `mean_diff` indicates the model achieves LOWER error than `ref_model`.
-    Applies Holm-Bonferroni correction across all candidate models within each regime.
-    """
+    """Paired descriptive comparison of every model against `ref_model` per regime."""
+    has_sf = "subfield" in per_topic_df.columns
     rows = []
     for w in windows:
         sub = per_topic_df[per_topic_df["window"] == w]
         piv = sub.pivot(index="unique_id", columns="model", values=metric)
         if ref_model not in piv.columns:
             continue
-        ref_vals = piv[ref_model]
-        ref_mean = float(ref_vals.mean())
-        w_rows = []
+        sf_map = sub.drop_duplicates("unique_id").set_index("unique_id")["subfield"] if has_sf else None
+        ref_mean = float(piv[ref_model].mean())
         for m in piv.columns:
             if m == ref_model:
                 continue
             pair = piv[[m, ref_model]].dropna()
-            st = _paired_wilcoxon_stats(pair[m].to_numpy(), pair[ref_model].to_numpy())
-            model_mean = float(pair[m].mean())
-            w_rows.append({
+            sfs = sf_map.reindex(pair.index).to_numpy() if sf_map is not None else None
+            st = _paired_descriptive_stats(pair[m].to_numpy(), pair[ref_model].to_numpy(), subfields=sfs)
+            rows.append({
                 "window": w,
                 "ref_model": ref_model,
                 "model": m,
-                f"{metric}_mean": model_mean,
+                f"{metric}_mean": float(pair[m].mean()),
                 f"ref_{metric}_mean": ref_mean,
                 **st,
-                "direction": "Better" if st["rank_biserial"] > 0 else ("Worse" if st["rank_biserial"] < 0 else "Tie"),
+                "direction": "Better" if st["mean_diff"] < 0 else ("Worse" if st["mean_diff"] > 0 else "Tie"),
             })
-        w_df = pd.DataFrame(w_rows).sort_values(f"{metric}_mean").reset_index(drop=True)
-        w_df["p_holm"] = _holm_bonferroni(w_df["p_raw"].to_numpy())
-        w_df["sig_raw"] = w_df["p_raw"].map(lambda p: _sig_stars(p, alpha=alpha))
-        w_df["sig_holm"] = w_df["p_holm"].map(lambda p: _sig_stars(p, alpha=alpha))
-        rows.append(w_df)
     if not rows:
         return pd.DataFrame()
-    out = pd.concat(rows, ignore_index=True)
+    out = pd.DataFrame(rows)
     out["window"] = out["window"].astype(WINDOW_ORDER)
     return out.sort_values(["window", f"{metric}_mean"]).reset_index(drop=True)
 
 
-def wilcoxon_vs_best(
-    per_topic_df: pd.DataFrame,
-    metric: str = "mase",
-    windows: Iterable[str] = WINDOWS,
-    alpha: float = 0.05,
-) -> pd.DataFrame:
-    """Paired two-sided Wilcoxon signed-rank test of the #1 model (lowest mean) vs all others per regime."""
-    frames = []
-    for w in windows:
-        sub = per_topic_df[per_topic_df["window"] == w]
-        means = sub.groupby("model")[metric].mean().sort_values()
-        best_model = str(means.index[0])
-        frames.append(wilcoxon_vs_reference(sub, ref_model=best_model, metric=metric, windows=[w], alpha=alpha))
-    out = pd.concat(frames, ignore_index=True)
-    out["window"] = out["window"].astype(WINDOW_ORDER)
-    return out.sort_values(["window", f"{metric}_mean"]).reset_index(drop=True)
-
-
-def wilcoxon_pairwise_matrix(
-    per_topic_df: pd.DataFrame,
-    metric: str = "mase",
-    windows: Iterable[str] = WINDOWS,
-    alpha: float = 0.05,
-) -> pd.DataFrame:
-    """All unordered pairwise two-sided Wilcoxon signed-rank tests per regime with Holm-Bonferroni adjustment."""
-    frames = []
-    for w in windows:
-        sub = per_topic_df[per_topic_df["window"] == w]
-        piv = sub.pivot(index="unique_id", columns="model", values=metric)
-        models = piv.mean().sort_values().index.tolist()
-        w_rows = []
-        for i, ma in enumerate(models):
-            for mb in models[i + 1 :]:
-                pair = piv[[ma, mb]].dropna()
-                st = _paired_wilcoxon_stats(pair[ma].to_numpy(), pair[mb].to_numpy())
-                w_rows.append({
-                    "window": w,
-                    "model_a": ma,
-                    "model_b": mb,
-                    "mean_a": float(pair[ma].mean()),
-                    "mean_b": float(pair[mb].mean()),
-                    **st,
-                })
-        w_df = pd.DataFrame(w_rows)
-        w_df["p_holm"] = _holm_bonferroni(w_df["p_raw"].to_numpy())
-        w_df["sig_raw"] = w_df["p_raw"].map(lambda p: _sig_stars(p, alpha=alpha))
-        w_df["sig_holm"] = w_df["p_holm"].map(lambda p: _sig_stars(p, alpha=alpha))
-        frames.append(w_df)
-    out = pd.concat(frames, ignore_index=True)
-    out["window"] = out["window"].astype(WINDOW_ORDER)
-    return out
-
-
-def wilcoxon_tier_comparison(
+def compare_tier_vs_base(
     tier_pt: pd.DataFrame,
     base_pt: pd.DataFrame,
     metric: str = "mase",
     windows: Iterable[str] = WINDOWS,
-    alpha: float = 0.10,
 ) -> pd.DataFrame:
-    """Paired two-sided Wilcoxon test of each model in `tier_pt` vs. the same model in `base_pt`.
-
-    Negative `mean_diff` / `median_diff` and positive `rank_biserial` mean the new tier IMPROVED
-    the model relative to the base tier (lower error).
-    """
+    """Paired descriptive comparison of each model in `tier_pt` vs. the same model in `base_pt`."""
     common_models = sorted(set(tier_pt["model"]).intersection(set(base_pt["model"])))
-    frames = []
+    has_sf = "subfield" in tier_pt.columns
+    rows = []
     for w in windows:
-        w_rows = []
         for m in common_models:
-            t_sub = tier_pt[(tier_pt["window"] == w) & (tier_pt["model"] == m)][["unique_id", metric]]
+            t_cols = ["unique_id", metric] + (["subfield"] if has_sf else [])
+            t_sub = tier_pt[(tier_pt["window"] == w) & (tier_pt["model"] == m)][t_cols]
             b_sub = base_pt[(base_pt["window"] == w) & (base_pt["model"] == m)][["unique_id", metric]]
             pair = t_sub.merge(b_sub, on="unique_id", suffixes=("_tier", "_base")).dropna()
             if len(pair) == 0:
                 continue
-            st = _paired_wilcoxon_stats(pair[f"{metric}_tier"].to_numpy(), pair[f"{metric}_base"].to_numpy())
-            w_rows.append({
+            sfs = pair["subfield"].to_numpy() if has_sf else None
+            st = _paired_descriptive_stats(
+                pair[f"{metric}_tier"].to_numpy(),
+                pair[f"{metric}_base"].to_numpy(),
+                subfields=sfs,
+            )
+            rows.append({
                 "window": w,
                 "model": m,
                 f"{metric}_base": float(pair[f"{metric}_base"].mean()),
                 f"{metric}_tier": float(pair[f"{metric}_tier"].mean()),
                 **st,
-                "direction": "Improved" if st["rank_biserial"] > 0 else ("Worse" if st["rank_biserial"] < 0 else "Tie"),
+                "direction": "Improved" if st["mean_diff"] < 0 else ("Worse" if st["mean_diff"] > 0 else "Tie"),
             })
-        if w_rows:
-            w_df = pd.DataFrame(w_rows).sort_values("mean_diff").reset_index(drop=True)
-            w_df["p_holm"] = _holm_bonferroni(w_df["p_raw"].to_numpy())
-            w_df["sig_raw"] = w_df["p_raw"].map(lambda p: _sig_stars(p, alpha=alpha))
-            w_df["sig_holm"] = w_df["p_holm"].map(lambda p: _sig_stars(p, alpha=alpha))
-            frames.append(w_df)
-    if not frames:
+    if not rows:
         return pd.DataFrame()
-    out = pd.concat(frames, ignore_index=True)
+    out = pd.DataFrame(rows)
     out["window"] = out["window"].astype(WINDOW_ORDER)
     return out.sort_values(["window", "mean_diff"]).reset_index(drop=True)
 
 
 def plot_all_models_mase_comparison(
     summary_df: pd.DataFrame,
-    wilcox_naive_df: pd.DataFrame,
     save_path: Path,
     title: str | None = None,
-    alpha: float = 0.05,
     windows: Iterable[str] | None = None,
 ) -> Path:
-    """Plot a multi-panel Mean MASE bar chart with Holm-Bonferroni significance stars vs. Naive."""
-    sig_map = {
-        (str(r["window"]), str(r["model"])): (str(r["sig_holm"]), str(r["direction"]))
-        for _, r in wilcox_naive_df.iterrows()
-    }
+    """Plot a multi-panel horizontal Mean MASE bar chart across all models and regimes."""
     titles = {
         "emerging": "Emerging (2008–2010, n=292)",
         "established": "Established (2017–2019, n=292)",
@@ -985,16 +877,17 @@ def plot_all_models_mase_comparison(
         df_plot["family"] = df_plot["model"].map(FAMILY_MAP).fillna("Other")
     use_windows = [w for w in WINDOWS if w in set(df_plot["window"].astype(str))] if windows is None else list(windows)
 
-    fig, axes = plt.subplots(1, len(use_windows), figsize=(6.5 * len(use_windows), 6.2), constrained_layout=True)
+    fig, axes = plt.subplots(1, len(use_windows), figsize=(6.3 * len(use_windows), 5.2), constrained_layout=True)
     axes = np.atleast_1d(axes)
 
     for ax, w in zip(axes, use_windows):
         sub = df_plot[df_plot["window"] == w].sort_values("mase_mean", ascending=False).reset_index(drop=True)
         naive_val = float(sub.loc[sub["model"] == "Naive", "mase_mean"].iloc[0])
+        best_val = float(sub["mase_mean"].min())
         colors = [FAMILY_COLORS.get(f, "#888888") for f in sub["family"]]
         y_pos = np.arange(len(sub))
 
-        ax.barh(y_pos, sub["mase_mean"], color=colors, edgecolor="#333333", linewidth=0.55, alpha=0.90, height=0.68, zorder=2)
+        ax.barh(y_pos, sub["mase_mean"], color=colors, edgecolor="#333333", linewidth=0.55, alpha=0.90, height=0.66, zorder=2)
         ax.axvline(naive_val, color="#222222", linestyle="--", linewidth=1.25, alpha=0.80, zorder=1)
 
         xmax = float(sub["mase_mean"].max())
@@ -1002,34 +895,19 @@ def plot_all_models_mase_comparison(
         for idx, row in sub.iterrows():
             m = str(row["model"])
             val = float(row["mase_mean"])
-            if m == "Naive":
-                lbl, tcol = f"{val:.3f} (ref)", "#333333"
-            else:
-                star, direction = sig_map.get((w, m), ("ns", "Tie"))
-                if star == "ns":
-                    lbl, tcol = f"{val:.3f}", "#222222"
-                elif direction == "Better":
-                    lbl, tcol = f"{val:.3f} {star}", "#1b7837"
-                else:
-                    lbl, tcol = f"{val:.3f} {star}", "#b2182b"
+            is_best = abs(val - best_val) < 1e-12
+            lbl = f"{val:.3f} (ref)" if m == "Naive" else f"{val:.3f}"
+            fw = "bold" if (is_best or m == "Naive") else "normal"
 
-            # Keep label inside the bar when it would cross the dashed Naive reference line
+            # Keep label cleanly inside bar when it would cross the vertical Naive reference line
             if val < naive_val and (naive_val - val) < xmax * 0.16:
-                ax.text(
-                    val - pad, idx, lbl, va="center", ha="right",
-                    fontsize=8.4, fontweight="bold" if tcol != "#222222" else "normal",
-                    color="white", zorder=4,
-                )
+                ax.text(val - pad, idx, lbl, va="center", ha="right", fontsize=8.6, fontweight=fw, color="white", zorder=4)
             else:
-                ax.text(
-                    val + pad, idx, lbl, va="center", ha="left",
-                    fontsize=8.4, fontweight="bold" if tcol != "#222222" else "normal",
-                    color=tcol, zorder=4,
-                )
+                ax.text(val + pad, idx, lbl, va="center", ha="left", fontsize=8.6, fontweight=fw, color="#222222", zorder=4)
 
         ax.set_yticks(y_pos)
-        ax.set_yticklabels(sub["model"], fontsize=9.4)
-        ax.set_xlim(0, xmax * 1.24)
+        ax.set_yticklabels(sub["model"], fontsize=9.6)
+        ax.set_xlim(0, xmax * 1.22)
         ax.set_xlabel("Mean MASE (lower is better)", fontsize=9.8)
         ax.set_title(titles[w], fontsize=11.4, fontweight="bold", pad=8)
         ax.grid(axis="x", alpha=0.3, zorder=0)
@@ -1042,182 +920,12 @@ def plot_all_models_mase_comparison(
         for fam in present_fams
     ]
     fig.legend(
-        handles=legend_handles, loc="upper center", bbox_to_anchor=(0.5, 1.055),
-        ncol=len(present_fams), frameon=False, fontsize=9.0,
-    )
-    sig_legend = (
-        "† p<0.10, * p<0.05, ** p<0.01, *** p<0.001"
-        if alpha >= 0.10
-        else "* p<0.05, ** p<0.01, *** p<0.001"
+        handles=legend_handles, loc="upper center", bbox_to_anchor=(0.5, 1.06),
+        ncol=len(present_fams), frameon=False, fontsize=9.2,
     )
     fig.suptitle(
-        title or (
-            "Tier 1 (ts_only) Simplex-Normalized Benchmark — All 292 CS Topics\n"
-            f"(Stars vs. Naive via Paired Wilcoxon Signed-Rank Test, Holm–Bonferroni: {sig_legend}; green=better, red=worse)"
-        ),
-        fontsize=12.0, fontweight="bold", y=1.12,
-    )
-    save_path = Path(save_path)
-    save_path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(save_path, dpi=180, bbox_inches="tight")
-    plt.close(fig)
-    return save_path
-
-
-def plot_wilcoxon_pairwise_heatmap(
-    per_topic_df: pd.DataFrame,
-    pairwise_df: pd.DataFrame,
-    save_path: Path,
-    metric: str = "mase",
-    title: str | None = None,
-    use_holm: bool = True,
-    alpha: float = 0.05,
-    windows: Iterable[str] | None = None,
-) -> Path:
-    """Plot a 3-panel pairwise Wilcoxon significance heatmap (row model vs column model).
-
-    Cells are colored by direction & significance level (green = row significantly better than col,
-    red = row significantly worse than col, light gray = not significant after correction), annotated
-    with significance stars (`***`, `**`, `*`, and `†` when `alpha >= 0.10`).
-    """
-    p_col = "p_holm" if use_holm else "p_raw"
-    include_p10 = alpha >= 0.10
-    if include_p10:
-        # Discrete codes: -4..-1 (worse), 0 (ns), +1..+4 (better), +5 (diag)
-        cmap = ListedColormap([
-            "#b2182b",  # -4: worse p < 0.001
-            "#ef8a62",  # -3: worse p < 0.01
-            "#fddbc7",  # -2: worse p < 0.05
-            "#fef0d9",  # -1: worse p < 0.10
-            "#f0f0f0",  #  0: ns
-            "#edf8e9",  # +1: better p < 0.10
-            "#bae4b3",  # +2: better p < 0.05
-            "#74c476",  # +3: better p < 0.01
-            "#1b7837",  # +4: better p < 0.001
-            "#ffffff",  # +5: diagonal
-        ])
-        offset, diag_code, vmax = 4, 5, 9
-    else:
-        # Discrete codes: -3..-1 (row significantly worse), 0 (ns), +1..+3 (row significantly better), 4 (diag)
-        cmap = ListedColormap([
-            "#b2182b",  # -3: worse p < 0.001
-            "#ef8a62",  # -2: worse p < 0.01
-            "#fddbc7",  # -1: worse p < 0.05
-            "#f0f0f0",  #  0: ns
-            "#d9f0d3",  # +1: better p < 0.05
-            "#7fbf7b",  # +2: better p < 0.01
-            "#1b7837",  # +3: better p < 0.001
-            "#ffffff",  # +4: diagonal
-        ])
-        offset, diag_code, vmax = 3, 4, 7
-
-    use_windows = [w for w in WINDOWS if w in set(per_topic_df["window"].astype(str))] if windows is None else list(windows)
-    fig, axes = plt.subplots(1, len(use_windows), figsize=(7.2 * len(use_windows), 7.2), constrained_layout=True)
-    axes = np.atleast_1d(axes)
-    regime_titles = {
-        "emerging": "Emerging (2008–2010, n=292)",
-        "established": "Established (2017–2019, n=292)",
-        "full": "Full (2023–2025, n=292)",
-    }
-
-    for ax, w in zip(axes, use_windows):
-        sub = per_topic_df[per_topic_df["window"] == w]
-        order = sub.groupby("model")[metric].mean().sort_values().index.tolist()
-        m = len(order)
-        idx_map = {name: i for i, name in enumerate(order)}
-        grid = np.zeros((m, m), dtype=int)
-        np.fill_diagonal(grid, diag_code)
-        labels = [["" for _ in range(m)] for _ in range(m)]
-
-        pw = pairwise_df[pairwise_df["window"] == w]
-        for _, r in pw.iterrows():
-            i, j = idx_map[r["model_a"]], idx_map[r["model_b"]]
-            p = float(r[p_col])
-            r_rb = float(r["rank_biserial"])  # > 0 means a better than b
-            if include_p10:
-                if p < 0.001:
-                    lvl, star = 4, "***"
-                elif p < 0.01:
-                    lvl, star = 3, "**"
-                elif p < 0.05:
-                    lvl, star = 2, "*"
-                elif p < 0.10:
-                    lvl, star = 1, "†"
-                else:
-                    lvl, star = 0, ""
-            else:
-                if p < 0.001:
-                    lvl, star = 3, "***"
-                elif p < 0.01:
-                    lvl, star = 2, "**"
-                elif p < 0.05:
-                    lvl, star = 1, "*"
-                else:
-                    lvl, star = 0, ""
-
-            sgn = 1 if r_rb > 0 else (-1 if r_rb < 0 else 0)
-            grid[i, j] = sgn * lvl
-            grid[j, i] = -sgn * lvl
-            labels[i][j] = star
-            labels[j][i] = star
-
-        ax.imshow(grid + offset, cmap=cmap, vmin=0, vmax=vmax, aspect="equal")
-        for i in range(m):
-            for j in range(m):
-                if i == j:
-                    ax.text(j, i, "—", ha="center", va="center", fontsize=7.5, color="#bbbbbb")
-                elif labels[i][j]:
-                    txt_color = "white" if abs(grid[i, j]) == offset else "#111111"
-                    ax.text(j, i, labels[i][j], ha="center", va="center", fontsize=7.5, fontweight="bold", color=txt_color)
-
-        ax.set_xticks(np.arange(m))
-        ax.set_yticks(np.arange(m))
-        ax.set_xticklabels(order, rotation=55, ha="right", fontsize=8.0)
-        ax.set_yticklabels(order, fontsize=8.2)
-        ax.set_xticks(np.arange(-0.5, m, 1), minor=True)
-        ax.set_yticks(np.arange(-0.5, m, 1), minor=True)
-        ax.grid(which="minor", color="#cccccc", linestyle="-", linewidth=0.4)
-        ax.tick_params(which="minor", bottom=False, left=False)
-        ax.set_title(regime_titles.get(w, w), fontsize=11.0, fontweight="bold", pad=8)
-
-    if include_p10:
-        legend_handles = [
-            Patch(facecolor="#1b7837", edgecolor="#444", label="Row better (p<0.001, ***)"),
-            Patch(facecolor="#74c476", edgecolor="#444", label="Row better (p<0.01, **)"),
-            Patch(facecolor="#bae4b3", edgecolor="#444", label="Row better (p<0.05, *)"),
-            Patch(facecolor="#edf8e9", edgecolor="#444", label="Row better (p<0.10, †)"),
-            Patch(facecolor="#f0f0f0", edgecolor="#444", label="ns"),
-            Patch(facecolor="#fef0d9", edgecolor="#444", label="Row worse (p<0.10, †)"),
-            Patch(facecolor="#fddbc7", edgecolor="#444", label="Row worse (p<0.05, *)"),
-            Patch(facecolor="#ef8a62", edgecolor="#444", label="Row worse (p<0.01, **)"),
-            Patch(facecolor="#b2182b", edgecolor="#444", label="Row worse (p<0.001, ***)"),
-        ]
-        leg_ncol = 5
-    else:
-        legend_handles = [
-            Patch(facecolor="#1b7837", edgecolor="#444", label="Row better (p < 0.001, ***)"),
-            Patch(facecolor="#7fbf7b", edgecolor="#444", label="Row better (p < 0.01, **)"),
-            Patch(facecolor="#d9f0d3", edgecolor="#444", label="Row better (p < 0.05, *)"),
-            Patch(facecolor="#f0f0f0", edgecolor="#444", label="Not significant (ns)"),
-            Patch(facecolor="#fddbc7", edgecolor="#444", label="Row worse (p < 0.05, *)"),
-            Patch(facecolor="#ef8a62", edgecolor="#444", label="Row worse (p < 0.01, **)"),
-            Patch(facecolor="#b2182b", edgecolor="#444", label="Row worse (p < 0.001, ***)"),
-        ]
-        leg_ncol = 7
-    fig.legend(
-        handles=legend_handles,
-        loc="upper center",
-        bbox_to_anchor=(0.5, 1.055 if include_p10 else 1.045),
-        ncol=leg_ncol,
-        frameon=False,
-        fontsize=8.4,
-    )
-    corr_label = "Holm–Bonferroni adjusted" if use_holm else "Unadjusted"
-    fig.suptitle(
-        title or f"Pairwise Paired Wilcoxon Signed-Rank Test on Per-Topic {metric.upper()} ({corr_label}, Models Ordered Best → Worst)",
-        fontsize=12.8,
-        fontweight="bold",
-        y=1.105 if include_p10 else 1.085,
+        title or "Tier 1 (ts_only) Simplex-Normalized Benchmark — All 292 CS Topics (Mean MASE)",
+        fontsize=12.4, fontweight="bold", y=1.12,
     )
     save_path = Path(save_path)
     save_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1228,20 +936,10 @@ def plot_wilcoxon_pairwise_heatmap(
 
 def plot_tier2_feature_group_comparison(
     summary_6col_df: pd.DataFrame,
-    wilcoxon_by_group: dict[str, pd.DataFrame],
     save_path: Path,
     title: str | None = None,
 ) -> Path:
-    """Plot a 3-panel grouped Mean MASE comparison across all 6 Tier 2 feature groups.
-
-    Annotates bars with Holm-Bonferroni significance stars vs. Tier 1 (`Lagged Shares Only`):
-    green = significantly better than Tier 1, red = significantly worse than Tier 1.
-    """
-    w_map: dict[tuple[str, str, str], tuple[str, str]] = {}
-    for grp_lbl, dfw in wilcoxon_by_group.items():
-        for _, r in dfw.iterrows():
-            w_map[(str(r["window"]), str(r["model"]), grp_lbl)] = (str(r["sig_holm"]), str(r["direction"]))
-
+    """Plot a 3-panel grouped Mean MASE comparison across all 6 Tier 2 feature groups."""
     models = ["HuberRidge", "RandomForest", "TiDE", "TabPFN_v2"]
     model_labels = ["Huber-Ridge", "Random Forest", "TiDE", "TabPFN v2"]
     groups_all = [
@@ -1259,7 +957,7 @@ def plot_tier2_feature_group_comparison(
     ]
 
     fig, axes = plt.subplots(
-        1, 3, figsize=(23.5, 6.5), constrained_layout=True, gridspec_kw={"width_ratios": [1.0, 1.46, 1.46]}
+        1, 3, figsize=(23.5, 6.4), constrained_layout=True, gridspec_kw={"width_ratios": [1.0, 1.46, 1.46]}
     )
 
     for ax, (w, rtitle, grps, ylim) in zip(axes, regime_specs):
@@ -1268,6 +966,12 @@ def plot_tier2_feature_group_comparison(
         n_g = len(grps)
         x = np.arange(len(models)) * (1.26 if n_g == 6 else 1.14)
         width = 0.96 / n_g
+
+        # Identify best (lowest Mean MASE) feature group per model for bold highlighting
+        best_per_model = {}
+        for m in models:
+            m_vals = sub[(sub["model"] == m) & (sub["feature_group"].isin([g[0] for g in grps]))]["mase_mean"]
+            best_per_model[m] = float(m_vals.min()) if len(m_vals) else np.nan
 
         ax.axhline(naive_val, color="#222222", linestyle="--", linewidth=1.35, zorder=2)
 
@@ -1285,18 +989,12 @@ def plot_tier2_feature_group_comparison(
             for xi, m, val in zip(offs, models, vals):
                 if np.isnan(val):
                     continue
-                star, direction = w_map.get((w, m, g_key), ("ns", "Tie"))
-                if star != "ns" and g_key != "Lagged Shares Only (3)":
-                    lbl = f"{val:.3f}\n{star}"
-                    tcol = "#1b7837" if direction == "Improved" else "#b2182b"
-                    fw = "bold"
-                else:
-                    lbl = f"{val:.3f}"
-                    tcol = "#222222"
-                    fw = "normal"
+                is_best = abs(val - best_per_model[m]) < 1e-12
                 ax.text(
-                    xi, val + (ylim[1] - ylim[0]) * 0.012, lbl,
-                    ha="center", va="bottom", fontsize=6.0 if n_g == 6 else 6.6, fontweight=fw, color=tcol, zorder=5,
+                    xi, val + (ylim[1] - ylim[0]) * 0.012, f"{val:.3f}",
+                    ha="center", va="bottom", fontsize=6.2 if n_g == 6 else 6.8,
+                    fontweight="bold" if is_best else "normal",
+                    color="#1b7837" if is_best else "#222222", zorder=5,
                 )
 
         if w == "full":
@@ -1331,12 +1029,8 @@ def plot_tier2_feature_group_comparison(
     handles, labels = axes[1].get_legend_handles_labels()
     fig.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.5, 1.07), ncol=6, frameon=False, fontsize=9.3)
     fig.suptitle(
-        title or (
-            "Tier 2 Feature-Group Comparison — Mean MASE Across All 292 CS Topics\n"
-            "(Stars vs. Lagged Shares Only via Paired Wilcoxon Signed-Rank Test, Holm–Bonferroni: "
-            "† p<0.10, * p<0.05, ** p<0.01, *** p<0.001; green=better, red=worse)"
-        ),
-        fontsize=12.4, fontweight="bold", y=1.14,
+        title or "Tier 2 Feature-Group Comparison — Mean MASE Across All 292 CS Topics (Best per Model Highlighted in Bold Green)",
+        fontsize=12.4, fontweight="bold", y=1.13,
     )
     save_path = Path(save_path)
     save_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1503,16 +1197,12 @@ def plot_permutation_importance_heatmap(
 
 def plot_tier3_residual_comparison(
     summary_df: pd.DataFrame,
-    wilcoxon_vs_base: pd.DataFrame,
     naive_mase: float,
     save_path: Path,
     base_tiers: Iterable[str] = ("ts_only", "pub_mix", "pub_growth3"),
     title: str | None = None,
 ) -> Path:
-    """Plot grouped `full` (2023–2025) Mean MASE comparing Base vs. 2-Stage Residual models.
-
-    Annotates bars with Holm-Bonferroni significance stars vs. each panel's Stage-1 base tier.
-    """
+    """Plot grouped `full` (2023–2025) Mean MASE comparing Base vs. 2-Stage Residual models."""
     tier_titles = {
         "ts_only": "Base: Tier 1 (`ts_only`)",
         "pub_mix": "Base: Tier 2 (`pub_mix`)",
@@ -1520,14 +1210,6 @@ def plot_tier3_residual_comparison(
     }
     models = ["HuberRidge", "RandomForest", "TiDE", "TabPFN_v2"]
     model_labels = ["Huber-Ridge", "Random Forest", "TiDE", "TabPFN v2"]
-
-    w_map: dict[tuple[str, str, str], tuple[str, str]] = {}
-    if wilcoxon_vs_base is not None and len(wilcoxon_vs_base):
-        for _, r in wilcoxon_vs_base.iterrows():
-            w_map[(str(r["base_tier"]), str(r["variant"]), str(r["model"]))] = (
-                str(r["sig_holm"]),
-                str(r["direction"]),
-            )
 
     variant_palette = {
         "Base (Stage 1)":            "#5b6d82",
@@ -1562,6 +1244,11 @@ def plot_tier3_residual_comparison(
         ymin = max(2.20, float(np.nanmin(np.append(vals_all, naive_mase))) - 0.14)
         ymax = float(np.nanmax(np.append(vals_all, naive_mase))) + 0.16
 
+        best_per_model = {
+            m: float(sub[(sub["model"] == m) & (sub["variant"].isin(present_vars))]["mase_mean"].min())
+            for m in models
+        }
+
         ax.axhline(naive_mase, color="#222222", linestyle="--", linewidth=1.35, zorder=2)
 
         for vi, var_lbl in enumerate(present_vars):
@@ -1579,18 +1266,12 @@ def plot_tier3_residual_comparison(
             for xi, m, val in zip(offs, models, vals):
                 if np.isnan(val):
                     continue
-                star, direction = w_map.get((bt, var_lbl, m), ("ns", "Tie"))
-                if star != "ns" and var_lbl != "Base (Stage 1)":
-                    lbl = f"{val:.3f}\n{star}"
-                    tcol = "#1b7837" if direction == "Improved" else "#b2182b"
-                    fw = "bold"
-                else:
-                    lbl = f"{val:.3f}"
-                    tcol = "#222222"
-                    fw = "normal"
+                is_best = abs(val - best_per_model[m]) < 1e-12
                 ax.text(
-                    xi, val + (ymax - ymin) * 0.015, lbl,
-                    ha="center", va="bottom", fontsize=6.4 if n_v >= 5 else 7.2, fontweight=fw, color=tcol, zorder=5,
+                    xi, val + (ymax - ymin) * 0.015, f"{val:.3f}",
+                    ha="center", va="bottom", fontsize=6.6 if n_v >= 5 else 7.4,
+                    fontweight="bold" if is_best else "normal",
+                    color="#1b7837" if is_best else "#222222", zorder=5,
                 )
 
         ax.text(
@@ -1608,7 +1289,6 @@ def plot_tier3_residual_comparison(
         ax.spines["top"].set_visible(False)
         ax.spines["right"].set_visible(False)
 
-    # Collect legend entries across all axes so variants present only on panel 0 still appear
     seen_lbls: dict[str, object] = {}
     for ax in axes:
         for h, l in zip(*ax.get_legend_handles_labels()):
@@ -1619,12 +1299,8 @@ def plot_tier3_residual_comparison(
         frameon=False, fontsize=9.4,
     )
     fig.suptitle(
-        title or (
-            "Tier 3 (2-Stage Huber-Ridge Residual Correction) — Full Regime (2023–2025, All 292 CS Topics)\n"
-            "(Stars vs. Stage-1 Base via Paired Wilcoxon Signed-Rank Test, Holm–Bonferroni: "
-            "† p<0.10, * p<0.05, ** p<0.01, *** p<0.001; green=better, red=worse)"
-        ),
-        fontsize=12.2, fontweight="bold", y=1.14,
+        title or "Tier 3 (2-Stage Huber-Ridge Residual Correction) — Full Regime (2023–2025, All 292 CS Topics)",
+        fontsize=12.4, fontweight="bold", y=1.13,
     )
     save_path = Path(save_path)
     save_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1721,32 +1397,24 @@ def plot_tier3_horizon_and_coefs(
 
 def plot_tier3_method_comparison(
     comp_df: pd.DataFrame,
-    wilcoxon_df: pd.DataFrame,
     naive_mase: float,
     save_path: Path,
     method_order: Sequence[str] | None = None,
     title: str | None = None,
 ) -> Path:
-    """Plot a single-panel head-to-head comparison of Tier 3 modeling strategies on `ts_only` (`full`).
-
-    Compares Base Tier 1 (`ts_only`), 2-Stage Linear (Huber-Ridge), 2-Stage Nonlinear (Shallow RF, TabPFN),
-    and Direct Full-Sequence Joint Training with `company_data_available` indicator.
-    """
+    """Plot a single-panel head-to-head comparison of Tier 3 modeling strategies on `ts_only` (`full`)."""
     models = ["HuberRidge", "RandomForest", "TiDE", "TabPFN_v2"]
     model_labels = ["Huber-Ridge", "Random Forest", "TiDE", "TabPFN v2"]
     palette = {
         "Base: Tier 1 (ts_only)":             "#5b6d82",
         "2-Stage Ridge (Levels 3)":           "#2ca02c",
+        "2-Stage Ridge (All 4)":              "#1f77b4",
         "2-Stage Shallow RF (Levels 3)":      "#17becf",
         "2-Stage TabPFN v2 (Levels 3)":       "#9467bd",
         "Direct Full-Seq + Flag (Levels 3)":  "#fd8d3c",
         "Direct Full-Seq + Flag (All 4)":     "#d64550",
     }
     methods = list(method_order) if method_order is not None else [m for m in palette if m in set(comp_df["method"])]
-    w_map = {}
-    if wilcoxon_df is not None and len(wilcoxon_df):
-        for _, r in wilcoxon_df.iterrows():
-            w_map[(str(r["method"]), str(r["model"]))] = (str(r["sig_holm"]), str(r["direction"]))
 
     fig, ax = plt.subplots(figsize=(15.5, 6.0), constrained_layout=True)
     n_m = len(methods)
@@ -1756,6 +1424,10 @@ def plot_tier3_method_comparison(
     vals_all = comp_df[comp_df["model"].isin(models)]["mase_mean"].to_numpy(dtype=float)
     ymin = max(2.25, float(np.nanmin(np.append(vals_all, naive_mase))) - 0.12)
     ymax = float(np.nanmax(np.append(vals_all, naive_mase))) + 0.16
+    best_per_model = {
+        m: float(comp_df[(comp_df["model"] == m) & (comp_df["method"].isin(methods))]["mase_mean"].min())
+        for m in models
+    }
 
     ax.axhline(naive_mase, color="#222222", linestyle="--", linewidth=1.35, zorder=2)
 
@@ -1773,18 +1445,12 @@ def plot_tier3_method_comparison(
         for xi, m, val in zip(offs, models, vals):
             if np.isnan(val):
                 continue
-            star, direction = w_map.get((m_lbl, m), ("ns", "Tie"))
-            if star != "ns" and m_lbl != "Base: Tier 1 (ts_only)":
-                lbl = f"{val:.3f}\n{star}"
-                tcol = "#1b7837" if direction == "Improved" else "#b2182b"
-                fw = "bold"
-            else:
-                lbl = f"{val:.3f}"
-                tcol = "#222222"
-                fw = "normal"
+            is_best = abs(val - best_per_model[m]) < 1e-12
             ax.text(
-                xi, val + (ymax - ymin) * 0.015, lbl,
-                ha="center", va="bottom", fontsize=7.0, fontweight=fw, color=tcol, zorder=5,
+                xi, val + (ymax - ymin) * 0.015, f"{val:.3f}",
+                ha="center", va="bottom", fontsize=7.2,
+                fontweight="bold" if is_best else "normal",
+                color="#1b7837" if is_best else "#222222", zorder=5,
             )
 
     ax.text(
@@ -1804,7 +1470,7 @@ def plot_tier3_method_comparison(
     fig.suptitle(
         title or (
             "Tier 3 Strategy Comparison on `ts_only` Base — Full Regime (2023–2025, All 292 CS Topics)\n"
-            "(2-Stage Linear vs. 2-Stage Nonlinear vs. Direct Full-Sequence + Indicator Flag; Stars vs. Tier 1 `ts_only`)"
+            "(2-Stage Linear vs. 2-Stage Nonlinear vs. Direct Full-Sequence + Indicator Flag)"
         ),
         fontsize=12.2, fontweight="bold", y=1.10,
     )

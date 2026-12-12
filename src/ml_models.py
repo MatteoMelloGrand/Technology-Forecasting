@@ -1,18 +1,15 @@
 """Global ML & Foundation Models for CS Topic-Share Forecasting (All 292 Topics).
 
-Implemented model families (7 models, reusable across Tiers 1–3):
+Implemented model families (4 constant global models across Tiers 1–3):
   1. Random Forest     (`tune_random_forest`, `fit_predict_rf`, `plot_rf_tuning`)
-  2. XGBoost           (`tune_xgboost`, `fit_predict_xgb`, `plot_xgb_tuning`)
-  3. LightGBM          (`tune_lightgbm`, `fit_predict_lgb`, `plot_lgb_tuning`)
-  4. Pooled HuberRidge (`tune_huber_ridge`, `fit_predict_huber`, `extract_huber_raw_coefs`, `plot_huber_tuning`)
-  5. TabPFN v2         (`evaluate_tabpfn_cv`, `fit_predict_tabpfn`) — zero-shot tabular FM (median)
-  6. Chronos-3 Base    (`run_chronos3_evaluation`) — zero-shot time-series FM (median + cross-learning)
-  7. TiDE              (`tune_and_evaluate_tide`, `plot_tide_tuning`) — PyTorch ResBlock + linear skip highway
-  8. Diagnostics       (`compute_cross_model_permutation_importance`) — post-hoc model-agnostic permutation ΔMASE
-  9. Tier 3 Residuals  (`generate_causal_oof_predictions`, `fit_predict_stage2_huber_ridge`, `fit_predict_stage2_nonlinear`) — 2-stage OOF residual models
+  2. Pooled HuberRidge (`tune_huber_ridge`, `fit_predict_huber`, `extract_huber_raw_coefs`, `plot_huber_tuning`)
+  3. TabPFN v2         (`evaluate_tabpfn_cv`, `fit_predict_tabpfn`) — zero-shot tabular FM (median)
+  4. TiDE              (`tune_and_evaluate_tide`, `plot_tide_tuning`) — PyTorch ResBlock + linear skip highway
+  5. Diagnostics       (`compute_cross_model_permutation_importance`) — post-hoc model-agnostic permutation ΔMASE
+  6. Tier 3 Residuals  (`generate_causal_oof_predictions`, `fit_predict_stage2_huber_ridge`, `fit_predict_stage2_nonlinear`) — 2-stage OOF residual models
 
 Standard locked-in protocol:
-  - Training objective : Unweighted L1 / MAE (trees & TiDE), Huber + Ridge (linear), predictive median (FMs)
+  - Training objective : Unweighted L1 / MAE (RF & TiDE), Huber + Ridge (linear), predictive median (TabPFN v2)
   - CV selection       : Strictly causal temporal backtesting Validation Mean MASE (tie-breaker: Median MASE)
   - Post-processing    : Simplex coherence (`clip >= 0`, divide by cross-topic sum) applied inside CV & test
 """
@@ -24,7 +21,7 @@ import time
 from pathlib import Path
 from typing import Sequence
 
-# Configure workspace model/data cache directories BEFORE importing tabpfn / chronos
+# Configure workspace model/data cache directories BEFORE importing tabpfn
 # so local checkpoints load offline without writing to user-home folders.
 _CACHE_ROOT = Path(__file__).resolve().parents[2] / ".cache"
 os.environ.setdefault("SKRUB_DATA_DIRECTORY", str(_CACHE_ROOT / "skrub"))
@@ -36,15 +33,12 @@ import numpy as np
 import pandas as pd
 import torch
 import torch.nn as nn
-from chronos import BaseChronosPipeline
-from lightgbm import LGBMRegressor
 from sklearn.ensemble import RandomForestRegressor
 from sklearn.linear_model import HuberRegressor
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 from tabpfn import TabPFNRegressor
 from tabpfn.constants import ModelVersion
-from xgboost import XGBRegressor
 
 from src.ml_pipeline import (
     CV_FOLD_SPECS,
@@ -206,350 +200,7 @@ def plot_rf_tuning(
 
 
 # =============================================================================
-# 2. XGBoost (Unweighted L1 / MAE + CV Mean MASE)
-# =============================================================================
-def tune_xgboost(
-    cv_folds: dict,
-    n_est_grid: Sequence[int] = (50, 100, 200, 400),
-    lr_grid: Sequence[float] = (0.03, 0.07, 0.15),
-    max_depth_grid: Sequence[int] = (2, 3, 5, 8),
-    subsample_grid: Sequence[float] = (0.8, 1.0),
-    colsample_grid: Sequence[float] = (0.7, 1.0),
-    min_child_weight: float = 5.0,
-    reg_lambda: float = 1.0,
-    target_scale: float = 1000.0,
-    feature_set: str = "ts_only",
-) -> tuple[pd.DataFrame, dict[str, dict]]:
-    """Tune L1 XGBRegressor via strictly temporal backtesting CV (selecting on Mean MASE).
-
-    Uses exact linear unit scaling (`y * target_scale`, predictions `/ target_scale`)
-    to prevent XGBoost's C++ float32 precision underflow on tiny topic shares (`O(1e-4)`).
-    """
-    n_est_sorted = sorted(int(n) for n in n_est_grid)
-    max_n = n_est_sorted[-1]
-    cv_rows = []
-    best_params: dict[str, dict] = {}
-
-    for rname in WINDOWS:
-        folds = cv_folds[rname]
-        for lr in lr_grid:
-            for depth in max_depth_grid:
-                for sub in subsample_grid:
-                    for col in colsample_grid:
-                        fold_scores = {n: [] for n in n_est_sorted}
-                        for fold_h in folds:
-                            fold_buf = {n: ([], [], [], []) for n in n_est_sorted}
-                            for h, fdata in fold_h.items():
-                                X_tr, y_tr = fdata["X_tr"], fdata["y_tr"]
-                                X_va, y_va, tk_va, s_va = fdata["X_va"], fdata["y_va"], fdata["tk_va"], fdata["s_va"]
-
-                                xgb = XGBRegressor(
-                                    n_estimators=max_n,
-                                    learning_rate=lr,
-                                    max_depth=depth,
-                                    subsample=sub,
-                                    colsample_bytree=col,
-                                    min_child_weight=min_child_weight,
-                                    reg_lambda=reg_lambda,
-                                    reg_alpha=0.0,
-                                    gamma=0.0,
-                                    objective="reg:absoluteerror",
-                                    tree_method="hist",
-                                    random_state=42 + h,
-                                    n_jobs=4,
-                                )
-                                xgb.fit(X_tr, y_tr * target_scale)
-                                for n_est in n_est_sorted:
-                                    yh = np.clip(xgb.predict(X_va, iteration_range=(0, n_est)) / target_scale, 0.0, 1.0)
-                                    fold_buf[n_est][0].append(y_va)
-                                    fold_buf[n_est][1].append(yh)
-                                    fold_buf[n_est][2].append(tk_va)
-                                    fold_buf[n_est][3].append(s_va)
-
-                            for n_est in n_est_sorted:
-                                fold_scores[n_est].append(
-                                    val_topic_metrics(
-                                        np.concatenate(fold_buf[n_est][0]),
-                                        np.concatenate(fold_buf[n_est][1]),
-                                        np.concatenate(fold_buf[n_est][2]),
-                                        np.concatenate(fold_buf[n_est][3]),
-                                    )
-                                )
-
-                        for n_est in n_est_sorted:
-                            row = {
-                                "feature_set": feature_set,
-                                "window": rname,
-                                "n_estimators": n_est,
-                                "learning_rate": float(lr),
-                                "max_depth": int(depth),
-                                "subsample": float(sub),
-                                "colsample_bytree": float(col),
-                            }
-                            row.update(_agg_fold_scores(fold_scores[n_est]))
-                            cv_rows.append(row)
-
-    cv_df = pd.DataFrame(cv_rows)
-    for rname in WINDOWS:
-        top = cv_df[cv_df["window"] == rname].sort_values(["val_mase_mean", "val_mase_median"]).iloc[0]
-        best_params[rname] = {
-            "n_estimators": int(top["n_estimators"]),
-            "learning_rate": float(top["learning_rate"]),
-            "max_depth": int(top["max_depth"]),
-            "subsample": float(top["subsample"]),
-            "colsample_bytree": float(top["colsample_bytree"]),
-            "min_child_weight": min_child_weight,
-            "reg_lambda": reg_lambda,
-            "reg_alpha": 0.0,
-            "gamma": 0.0,
-            "objective": "reg:absoluteerror",
-            "tree_method": "hist",
-            "_target_scale": target_scale,
-        }
-    return cv_df, best_params
-
-
-def fit_predict_xgb(
-    X_tr: np.ndarray,
-    y_tr: np.ndarray,
-    X_te: np.ndarray,
-    params: dict,
-    h: int,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Fit L1 XGBRegressor for horizon h (with exact linear unit scaling) and return `(y_hat, feature_importances)`."""
-    fit_params = dict(params)
-    target_scale = float(fit_params.pop("_target_scale", 1000.0))
-    xgb = XGBRegressor(**fit_params, random_state=42 + h, n_jobs=4)
-    xgb.fit(X_tr, y_tr * target_scale)
-    return xgb.predict(X_te) / target_scale, xgb.feature_importances_
-
-
-def plot_xgb_tuning(
-    cv_df: pd.DataFrame,
-    best_params: dict[str, dict],
-    save_path: Path,
-    title: str = "XGBoost (L1) — Temporal Backtesting CV Tuning (Mean MASE)",
-) -> Path:
-    """Plot Validation Mean MASE vs. max_depth and learning_rate at each regime's best (n_est, subsample, colsample)."""
-    fig, axes = plt.subplots(1, len(WINDOWS), figsize=(15.5, 4.5), constrained_layout=True)
-    depth_order = sorted(cv_df["max_depth"].unique().tolist())
-    lr_vals = sorted(cv_df["learning_rate"].unique().tolist())
-    styles = [("o-", "#1f77b4"), ("s--", "#ff7f0e"), ("^:", "#2ca02c"), ("d-.", "#9467bd")]
-
-    for ax, rname in zip(axes, WINDOWS):
-        bp = best_params[rname]
-        sub_cv = cv_df[
-            (cv_df["window"] == rname)
-            & (cv_df["n_estimators"] == bp["n_estimators"])
-            & (cv_df["subsample"] == bp["subsample"])
-            & (cv_df["colsample_bytree"] == bp["colsample_bytree"])
-        ]
-        for i, lr_val in enumerate(lr_vals):
-            style, col = styles[i % len(styles)]
-            s = sub_cv[sub_cv["learning_rate"] == lr_val].set_index("max_depth").reindex(depth_order)
-            ax.plot(range(len(depth_order)), s["val_mase_mean"], style, color=col, linewidth=1.8, markersize=6, label=f"lr={lr_val}")
-        best_val = cv_df[cv_df["window"] == rname].sort_values(["val_mase_mean", "val_mase_median"]).iloc[0]["val_mase_mean"]
-        ax.scatter([depth_order.index(bp["max_depth"])], [best_val], s=140, facecolors="none", edgecolors="#d62728", linewidths=2.2, zorder=5, label="Selected")
-        ax.set_xticks(range(len(depth_order)))
-        ax.set_xticklabels([str(d) for d in depth_order])
-        ax.set_xlabel("max_depth")
-        ax.set_ylabel("Validation Mean MASE")
-        ax.set_title(
-            f"{rname.capitalize()} (n={bp['n_estimators']}, sub={bp['subsample']}, col={bp['colsample_bytree']})\n"
-            f"Best CV Mean MASE = {best_val:.3f}",
-            fontsize=9.8,
-            fontweight="bold",
-        )
-        ax.grid(alpha=0.3)
-        ax.spines["top"].set_visible(False)
-        ax.spines["right"].set_visible(False)
-
-    axes[0].legend(fontsize=8.2, frameon=False)
-    fig.suptitle(title, fontsize=12.5, fontweight="bold")
-    save_path = Path(save_path)
-    save_path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(save_path, dpi=150, bbox_inches="tight")
-    plt.close(fig)
-    return save_path
-
-
-# =============================================================================
-# 3. LightGBM (Unweighted L1 / MAE + CV Mean MASE)
-# =============================================================================
-def tune_lightgbm(
-    cv_folds: dict,
-    n_est_grid: Sequence[int] = (50, 100, 200, 400),
-    lr_grid: Sequence[float] = (0.03, 0.07, 0.15),
-    num_leaves_grid: Sequence[int] = (4, 8, 15, 31, 63),
-    subsample_grid: Sequence[float] = (0.8, 1.0),
-    colsample_grid: Sequence[float] = (0.7, 1.0),
-    min_child_samples: int = 5,
-    reg_lambda: float = 1.0,
-    feature_set: str = "ts_only",
-) -> tuple[pd.DataFrame, dict[str, dict]]:
-    """Tune L1 LGBMRegressor via strictly temporal backtesting CV (selecting on Mean MASE)."""
-    n_est_sorted = sorted(int(n) for n in n_est_grid)
-    max_n = n_est_sorted[-1]
-    cv_rows = []
-    best_params: dict[str, dict] = {}
-
-    for rname in WINDOWS:
-        folds = cv_folds[rname]
-        for lr in lr_grid:
-            for n_leaves in num_leaves_grid:
-                for sub in subsample_grid:
-                    sub_freq = 1 if sub < 1.0 else 0
-                    for col in colsample_grid:
-                        fold_scores = {n: [] for n in n_est_sorted}
-                        for fold_h in folds:
-                            fold_buf = {n: ([], [], [], []) for n in n_est_sorted}
-                            for h, fdata in fold_h.items():
-                                X_tr, y_tr = fdata["X_tr"], fdata["y_tr"]
-                                X_va, y_va, tk_va, s_va = fdata["X_va"], fdata["y_va"], fdata["tk_va"], fdata["s_va"]
-
-                                lgb = LGBMRegressor(
-                                    n_estimators=max_n,
-                                    learning_rate=lr,
-                                    num_leaves=n_leaves,
-                                    max_depth=-1,
-                                    min_child_samples=min_child_samples,
-                                    subsample=sub,
-                                    subsample_freq=sub_freq,
-                                    colsample_bytree=col,
-                                    reg_lambda=reg_lambda,
-                                    reg_alpha=0.0,
-                                    min_split_gain=0.0,
-                                    objective="regression_l1",
-                                    importance_type="gain",
-                                    force_col_wise=True,
-                                    random_state=42 + h,
-                                    n_jobs=4,
-                                    verbose=-1,
-                                )
-                                lgb.fit(X_tr, y_tr)
-                                for n_est in n_est_sorted:
-                                    yh = np.clip(lgb.predict(X_va, num_iteration=n_est), 0.0, 1.0)
-                                    fold_buf[n_est][0].append(y_va)
-                                    fold_buf[n_est][1].append(yh)
-                                    fold_buf[n_est][2].append(tk_va)
-                                    fold_buf[n_est][3].append(s_va)
-
-                            for n_est in n_est_sorted:
-                                fold_scores[n_est].append(
-                                    val_topic_metrics(
-                                        np.concatenate(fold_buf[n_est][0]),
-                                        np.concatenate(fold_buf[n_est][1]),
-                                        np.concatenate(fold_buf[n_est][2]),
-                                        np.concatenate(fold_buf[n_est][3]),
-                                    )
-                                )
-
-                        for n_est in n_est_sorted:
-                            row = {
-                                "feature_set": feature_set,
-                                "window": rname,
-                                "n_estimators": n_est,
-                                "learning_rate": float(lr),
-                                "num_leaves": int(n_leaves),
-                                "subsample": float(sub),
-                                "colsample_bytree": float(col),
-                            }
-                            row.update(_agg_fold_scores(fold_scores[n_est]))
-                            cv_rows.append(row)
-
-    cv_df = pd.DataFrame(cv_rows)
-    for rname in WINDOWS:
-        top = cv_df[cv_df["window"] == rname].sort_values(["val_mase_mean", "val_mase_median"]).iloc[0]
-        sub_val = float(top["subsample"])
-        best_params[rname] = {
-            "n_estimators": int(top["n_estimators"]),
-            "learning_rate": float(top["learning_rate"]),
-            "num_leaves": int(top["num_leaves"]),
-            "max_depth": -1,
-            "min_child_samples": min_child_samples,
-            "subsample": sub_val,
-            "subsample_freq": 1 if sub_val < 1.0 else 0,
-            "colsample_bytree": float(top["colsample_bytree"]),
-            "reg_lambda": reg_lambda,
-            "reg_alpha": 0.0,
-            "min_split_gain": 0.0,
-            "objective": "regression_l1",
-            "importance_type": "gain",
-            "force_col_wise": True,
-            "verbose": -1,
-        }
-    return cv_df, best_params
-
-
-def fit_predict_lgb(
-    X_tr: np.ndarray,
-    y_tr: np.ndarray,
-    X_te: np.ndarray,
-    params: dict,
-    h: int,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Fit L1 LGBMRegressor for horizon h and return `(y_hat, normalized_gain_importances)`."""
-    lgb = LGBMRegressor(**params, random_state=42 + h, n_jobs=4)
-    lgb.fit(X_tr, y_tr)
-    imp = np.asarray(lgb.feature_importances_, dtype=float)
-    imp_sum = imp.sum()
-    if imp_sum > 0:
-        imp = imp / imp_sum
-    return lgb.predict(X_te), imp
-
-
-def plot_lgb_tuning(
-    cv_df: pd.DataFrame,
-    best_params: dict[str, dict],
-    save_path: Path,
-    title: str = "LightGBM (L1) — Temporal Backtesting CV Tuning (Mean MASE)",
-) -> Path:
-    """Plot Validation Mean MASE vs. num_leaves and learning_rate at each regime's best (n_est, subsample, colsample)."""
-    fig, axes = plt.subplots(1, len(WINDOWS), figsize=(15.5, 4.5), constrained_layout=True)
-    leaves_order = sorted(cv_df["num_leaves"].unique().tolist())
-    lr_vals = sorted(cv_df["learning_rate"].unique().tolist())
-    styles = [("o-", "#1f77b4"), ("s--", "#ff7f0e"), ("^:", "#2ca02c"), ("d-.", "#9467bd")]
-
-    for ax, rname in zip(axes, WINDOWS):
-        bp = best_params[rname]
-        sub_cv = cv_df[
-            (cv_df["window"] == rname)
-            & (cv_df["n_estimators"] == bp["n_estimators"])
-            & (cv_df["subsample"] == bp["subsample"])
-            & (cv_df["colsample_bytree"] == bp["colsample_bytree"])
-        ]
-        for i, lr_val in enumerate(lr_vals):
-            style, col = styles[i % len(styles)]
-            s = sub_cv[sub_cv["learning_rate"] == lr_val].set_index("num_leaves").reindex(leaves_order)
-            ax.plot(range(len(leaves_order)), s["val_mase_mean"], style, color=col, linewidth=1.8, markersize=6, label=f"lr={lr_val}")
-        best_val = cv_df[cv_df["window"] == rname].sort_values(["val_mase_mean", "val_mase_median"]).iloc[0]["val_mase_mean"]
-        ax.scatter([leaves_order.index(bp["num_leaves"])], [best_val], s=140, facecolors="none", edgecolors="#d62728", linewidths=2.2, zorder=5, label="Selected")
-        ax.set_xticks(range(len(leaves_order)))
-        ax.set_xticklabels([str(v) for v in leaves_order])
-        ax.set_xlabel("num_leaves")
-        ax.set_ylabel("Validation Mean MASE")
-        ax.set_title(
-            f"{rname.capitalize()} (n={bp['n_estimators']}, sub={bp['subsample']}, col={bp['colsample_bytree']})\n"
-            f"Best CV Mean MASE = {best_val:.3f}",
-            fontsize=9.8,
-            fontweight="bold",
-        )
-        ax.grid(alpha=0.3)
-        ax.spines["top"].set_visible(False)
-        ax.spines["right"].set_visible(False)
-
-    axes[0].legend(fontsize=8.2, frameon=False)
-    fig.suptitle(title, fontsize=12.5, fontweight="bold")
-    save_path = Path(save_path)
-    save_path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(save_path, dpi=150, bbox_inches="tight")
-    plt.close(fig)
-    return save_path
-
-
-
-# =============================================================================
-# 4. Pooled Huber-Ridge (StandardScaler + HuberRegressor, CV Mean MASE)
+# 2. Pooled Huber-Ridge (StandardScaler + HuberRegressor, CV Mean MASE)
 # =============================================================================
 def _build_huber_pipe(epsilon: float, alpha: float, max_iter: int = 500) -> Pipeline:
     return Pipeline([
@@ -715,7 +366,7 @@ def plot_huber_tuning(
 
 
 # =============================================================================
-# 5. TabPFN v2 (Zero-Shot Tabular Foundation Model, Predictive Median)
+# 3. TabPFN v2 (Zero-Shot Tabular Foundation Model, Predictive Median)
 # =============================================================================
 def _make_tabpfn_regressor(params: dict, h: int) -> TabPFNRegressor:
     """Instantiate TabPFN v2 Regressor cleanly on GPU (if available) or CPU."""
@@ -801,167 +452,7 @@ def fit_predict_tabpfn(
 
 
 # =============================================================================
-# 6. Chronos-3 (Zero-Shot Time-Series Foundation Model, Median + Group Attention)
-# =============================================================================
-def _load_chronos3_pipeline(
-    model_id: str = "amazon/chronos-3-base",
-    device: str | None = None,
-    local_files_only: bool = True,
-):
-    """Load Chronos-3 pipeline from workspace `.cache/hf` (falling back to Hub if needed)."""
-    dev = device or ("cuda" if torch.cuda.is_available() else "cpu")
-    try:
-        return BaseChronosPipeline.from_pretrained(
-            model_id,
-            device_map=dev,
-            dtype=torch.float32,
-            local_files_only=local_files_only,
-        )
-    except Exception:
-        return BaseChronosPipeline.from_pretrained(
-            model_id,
-            device_map=dev,
-            dtype=torch.float32,
-        )
-
-
-def _chronos3_predict_batch(
-    pipe,
-    ctx_df: pd.DataFrame,
-    prediction_length: int,
-    covariate_cols: list[str] | None = None,
-    cross_learning: bool = True,
-    batch_size: int | None = None,
-) -> pd.DataFrame:
-    """Run Chronos-3 `predict_df` on a strictly causal context slice, returning median (`0.5`) predictions."""
-    cols = ["topic_key", "ts", "share"] + (list(covariate_cols) if covariate_cols else [])
-    df_in = ctx_df[cols].copy()
-    eff_batch_size = batch_size if batch_size is not None else max(292, df_in["topic_key"].nunique())
-    pred_df = pipe.predict_df(
-        df_in,
-        id_column="topic_key",
-        timestamp_column="ts",
-        target="share",
-        prediction_length=prediction_length,
-        quantile_levels=[0.5],
-        cross_learning=cross_learning,
-        batch_size=eff_batch_size,
-    )
-    pred_df = pred_df.sort_values(["topic_key", "ts"]).copy()
-    pred_df["h"] = pred_df.groupby("topic_key").cumcount() + 1
-    pred_df["y_pred"] = np.clip(pred_df["0.5"].to_numpy(dtype=float), 0.0, 1.0)
-    return pred_df[["topic_key", "h", "y_pred"]]
-
-
-def run_chronos3_evaluation(
-    panel: pd.DataFrame,
-    model_id: str = "amazon/chronos-3-base",
-    model_name: str = "Chronos3_Base",
-    covariate_cols: list[str] | None = None,
-    cross_learning: bool = True,
-    batch_size: int | None = None,
-    feature_set: str = "ts_only",
-    horizon: int = 3,
-    test_scales: dict[tuple[str, str], float] | None = None,
-) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    """Evaluate zero-shot Chronos-3 on both causal CV folds and untouched test regimes.
-
-    Uses full active series history up to each origin year (zero manual standardization;
-    Chronos-3 applies built-in instance normalization). In Tiers 2 and 3, passing
-    `covariate_cols` feeds past-only publication/company features natively into Chronos-3.
-    """
-    pipe = _load_chronos3_pipeline(model_id=model_id)
-    work = panel.sort_values(["topic_key", "year"]).copy()
-    work["ts"] = pd.to_datetime(work["year"].astype(str) + "-01-01")
-    if test_scales is None:
-        test_scales = compute_test_origin_scales(panel)
-
-    # 1) Causal Temporal CV diagnostic scores (exact same origins & horizons as CV_FOLD_SPECS)
-    cv_rows = []
-    for rname in WINDOWS:
-        fold_scores = []
-        for vo, horizons in CV_FOLD_SPECS[rname]:
-            scale_map = compute_causal_topic_scales(panel, cutoff_year=vo)
-            max_h = max(horizons)
-            va_topics = panel[(panel["year"] == vo) & panel[f"y_t_plus_{max_h}"].notna()]["topic_key"].unique()
-            ctx = work[(work["topic_key"].isin(va_topics)) & (work["year"] <= vo)]
-            preds = _chronos3_predict_batch(
-                pipe, ctx, prediction_length=max_h, covariate_cols=covariate_cols,
-                cross_learning=cross_learning, batch_size=batch_size,
-            )
-            preds = preds[preds["h"].isin(horizons)]
-            va_rows = panel[(panel["year"] == vo) & (panel["topic_key"].isin(va_topics))]
-            y_trues, y_preds, tks, scales = [], [], [], []
-            for h in horizons:
-                p_h = preds[preds["h"] == h].set_index("topic_key")["y_pred"]
-                t_arr = va_rows["topic_key"].to_numpy()
-                y_trues.append(va_rows[f"y_t_plus_{h}"].to_numpy(dtype=float))
-                y_preds.append(p_h.reindex(t_arr).to_numpy(dtype=float))
-                tks.append(t_arr)
-                scales.append(np.array([scale_map[str(tk)] for tk in t_arr], dtype=float))
-            fold_scores.append(
-                val_topic_metrics(
-                    np.concatenate(y_trues),
-                    np.concatenate(y_preds),
-                    np.concatenate(tks),
-                    np.concatenate(scales),
-                )
-            )
-        row = {
-            "feature_set": feature_set,
-            "window": rname,
-            "model_id": model_id,
-            "cross_learning": cross_learning,
-        }
-        row.update(_agg_fold_scores(fold_scores))
-        cv_rows.append(row)
-    cv_df = pd.DataFrame(cv_rows)
-
-    # 2) Untouched test evaluation grouped strictly by origin_year (zero cross-topic future leakage)
-    eval_rows = []
-    for rname, test_mask, _ in get_regime_configs(panel):
-        test_df = panel[test_mask].copy()
-        for origin_yr, grp_te in test_df.groupby("year", sort=True):
-            batch_tks = grp_te["topic_key"].unique()
-            ctx = work[(work["topic_key"].isin(batch_tks)) & (work["year"] <= int(origin_yr))]
-            preds = _chronos3_predict_batch(
-                pipe,
-                ctx,
-                prediction_length=horizon,
-                covariate_cols=covariate_cols,
-                cross_learning=(cross_learning and len(batch_tks) > 1),
-                batch_size=batch_size,
-            )
-            p_map = preds.set_index(["topic_key", "h"])["y_pred"].to_dict()
-            for _, r in grp_te.iterrows():
-                tk = r["topic_key"]
-                for h in range(1, horizon + 1):
-                    eval_rows.append({
-                        "feature_set": feature_set,
-                        "window": rname,
-                        "model": model_name,
-                        "unique_id": tk,
-                        "topic_name": r["topic_name"],
-                        "subfield": r["subfield"],
-                        "h": h,
-                        "ds": int(r[f"target_year_{h}"]),
-                        "y_true": float(r[f"y_t_plus_{h}"]),
-                        "y_pred": float(p_map[(tk, h)]),
-                    })
-
-    if torch.cuda.is_available():
-        del pipe
-        torch.cuda.empty_cache()
-
-    eval_df, per_topic, summary_all = evaluate_predictions(
-        pd.DataFrame(eval_rows), panel=panel, feature_set=feature_set, test_scales=test_scales
-    )
-    return cv_df, eval_df, per_topic, summary_all
-
-
-
-# =============================================================================
-# 7. TiDE (Time-series Dense Encoder — Das et al., 2023, PyTorch L1 + CV MASE)
+# 4. TiDE (Time-series Dense Encoder — Das et al., 2023, PyTorch L1 + CV MASE)
 # =============================================================================
 def _build_tide_module(
     n_lags: int,
@@ -1376,7 +867,7 @@ def plot_tide_tuning(
 
 
 # =============================================================================
-# 8. Post-Hoc Cross-Model Permutation Importance (Simplex-Normalized Δ MASE)
+# 5. Post-Hoc Cross-Model Permutation Importance (Simplex-Normalized Δ MASE)
 # =============================================================================
 def compute_cross_model_permutation_importance(
     panel: pd.DataFrame,
@@ -1617,7 +1108,7 @@ def compute_cross_model_permutation_importance(
 
 
 # =============================================================================
-# 9. Tier 3 — Strictly Causal Stage-1 OOF Residuals & Stage-2 Huber-Ridge
+# 6. Tier 3 — Strictly Causal Stage-1 OOF Residuals & Stage-2 Huber-Ridge
 # =============================================================================
 def generate_causal_oof_predictions(
     panel: pd.DataFrame,
