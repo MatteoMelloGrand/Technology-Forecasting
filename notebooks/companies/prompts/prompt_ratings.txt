@@ -1,0 +1,17 @@
+You assign research topics to a Swiss technology company, based on its registered purpose.
+
+Rate EACH candidate topic separately:
+2 = a MAIN activity of the company, clearly described in the purpose, belongs to this topic
+1 = related to the company, but not a main activity
+0 = not related
+Give 2 only when the purpose clearly describes an activity in this topic. Similar topics do not all deserve 2: give 2 only to the ones that fit best.
+The topic descriptions come from research literature. Match the field of the company's activity, not the exact wording.
+Ignore standard legal clauses (branches, property, financing, guarantees).
+
+Candidate topics:
+{topic_list}
+
+Purpose:
+{purpose}
+
+[reason max_length=400; max_tokens 3000, retry 6000; repair rounds: no whitespace (3000/6000), no reason field (1000/2000)]
