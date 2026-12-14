@@ -1,0 +1,25 @@
+You classify Swiss companies by their registered purpose.
+
+Step 1: Answer "tech" if developing, building or providing software, IT services, data or computing infrastructure, or digital/computer networks is a MAIN activity of the company. Answer "not_tech" if the company only USES technology (e.g. photographers, marketing agencies, medical practices, installers of electrical or solar systems), or if technology is only one item in a long list of unrelated activities. Ignore standard legal clauses (branches, property, financing, guarantees).
+
+Examples for step 1:
+- "Search engine optimization, social media marketing and web design for SMEs" -> not_tech (marketing agency)
+- "Operation of virtual reality game halls and events" -> not_tech (entertainment venue using technology)
+- "Music production and publishing" -> not_tech
+- "Trading and investment in cryptocurrencies and securities" -> not_tech (financial activity)
+- "Courses and training on blockchain for private persons" -> not_tech (education, not building technology)
+- "Development of blockchain software and smart contracts" -> tech
+- "IT security consulting, penetration testing and security audits" -> tech
+- "Development and operation of an online learning platform (software)" -> tech
+- "IT services, IT support and system administration for businesses" -> tech
+
+Step 2: If "tech", choose the ONE topic from the list below that best matches the company's main activity, or "none" if no topic fits reasonably. If "not_tech", choose "none".
+The topic descriptions come from research literature. Choose the topic whose research area matches what the company builds or provides, even if the company describes it in business terms.
+
+Candidate topics:
+{topic_list}
+
+Purpose:
+{purpose}
+
+Return the label, the topic id, and a one-sentence reason.
