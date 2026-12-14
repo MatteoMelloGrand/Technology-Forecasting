@@ -49,6 +49,7 @@ from src.ml_pipeline import (
     evaluate_predictions,
     get_regime_configs,
     normalize_simplex_array,
+    resolve_feature_cols,
     val_topic_metrics,
 )
 
@@ -65,11 +66,15 @@ def tune_random_forest(
     cv_folds: dict,
     n_est_grid: Sequence[int] = (100, 300),
     max_depth_grid: Sequence[int | None] = (4, 8, 14, None),
-    max_feat_grid: Sequence[int | float | str] = (1, 2, 3),
+    max_feat_grid: Sequence[int | float | str] | dict[str, Sequence[int | float | str]] | None = None,
     min_samples_leaf: int = 5,
     feature_set: str = "ts_only",
 ) -> tuple[pd.DataFrame, dict[str, dict]]:
-    """Tune L1 RandomForestRegressor via strictly temporal backtesting CV (selecting on Mean MASE)."""
+    """Tune L1 RandomForestRegressor via strictly temporal backtesting CV (selecting on Mean MASE).
+
+    When `max_feat_grid=None`, adapts cleanly per regime: integer `{1..n_features}` for small
+    feature sets (`n_features <= 5`) and fractional `(0.25, 0.5, 0.75, 1.0)` otherwise.
+    """
     n_est_sorted = sorted(int(n) for n in n_est_grid)
     cv_rows = []
     best_params: dict[str, dict] = {}
@@ -77,8 +82,16 @@ def tune_random_forest(
 
     for rname in eval_windows:
         folds = cv_folds[rname]
+        first_h = next(iter(folds[0].values()))
+        n_feat = int(first_h["X_tr"].shape[1])
+        if max_feat_grid is None:
+            regime_mf = tuple(range(1, n_feat + 1)) if n_feat <= 5 else (0.25, 0.5, 0.75, 1.0)
+        elif isinstance(max_feat_grid, dict):
+            regime_mf = tuple(max_feat_grid[rname])
+        else:
+            regime_mf = tuple(max_feat_grid)
         for depth in max_depth_grid:
-            for max_f in max_feat_grid:
+            for max_f in regime_mf:
                 fold_scores = {n: [] for n in n_est_sorted}
                 for fold_h in folds:
                     fold_buf = {n: ([], [], [], []) for n in n_est_sorted}
@@ -124,6 +137,7 @@ def tune_random_forest(
                         "max_depth_val": depth,
                         "max_features": str(max_f),
                         "max_features_raw": max_f,
+                        "max_features_is_int": isinstance(max_f, (int, np.integer)),
                     }
                     row.update(_agg_fold_scores(fold_scores[n_est]))
                     cv_rows.append(row)
@@ -132,8 +146,8 @@ def tune_random_forest(
     for rname in eval_windows:
         top = cv_df[cv_df["window"] == rname].sort_values(["val_mase_mean", "val_mase_median"]).iloc[0]
         mf_raw = top["max_features_raw"]
-        if isinstance(mf_raw, (np.integer, int)):
-            mf_raw = int(mf_raw)
+        if bool(top["max_features_is_int"]):
+            mf_raw = int(round(float(mf_raw)))
         elif isinstance(mf_raw, (np.floating, float)):
             mf_raw = float(mf_raw)
         best_params[rname] = {
@@ -143,7 +157,7 @@ def tune_random_forest(
             "max_features": mf_raw,
             "min_samples_leaf": min_samples_leaf,
         }
-    return cv_df.drop(columns=["max_features_raw"]), best_params
+    return cv_df.drop(columns=["max_features_raw", "max_features_is_int"]), best_params
 
 
 def fit_predict_rf(
@@ -293,29 +307,30 @@ def fit_predict_huber(
 
 def extract_huber_raw_coefs(
     panel: pd.DataFrame,
-    feature_cols: list[str],
+    feature_cols: list[str] | dict[str, list[str]],
     best_params_by_regime: dict[str, dict],
     horizon: int = 3,
 ) -> pd.DataFrame:
     """Return learned raw-unit linear weights & intercept per (regime, h) for interpretability."""
     rows = []
-    feat_ok = panel[feature_cols].notna().all(axis=1)
     for rname, _, global_cutoff in get_regime_configs(panel, windows=list(best_params_by_regime.keys())):
+        cols = resolve_feature_cols(feature_cols, rname)
+        feat_ok = panel[cols].notna().all(axis=1)
         fit_params = dict(best_params_by_regime[rname])
         target_scale = float(fit_params.pop("_target_scale", 1000.0))
         for h in range(1, horizon + 1):
             tr = panel[(panel[f"target_year_{h}"] <= global_cutoff) & feat_ok & panel[f"y_t_plus_{h}"].notna()]
             pipe = _build_huber_pipe(**fit_params)
-            pipe.fit(tr[feature_cols].to_numpy(dtype=float), tr[f"y_t_plus_{h}"].to_numpy(dtype=float) * target_scale)
+            pipe.fit(tr[cols].to_numpy(dtype=float), tr[f"y_t_plus_{h}"].to_numpy(dtype=float) * target_scale)
             scaler = pipe.named_steps["scaler"]
             huber = pipe.named_steps["huber"]
             # Convert standardized coefficients back to raw share units
             raw_w = (huber.coef_ / scaler.scale_) / target_scale
             raw_b = (huber.intercept_ - float(np.dot(huber.coef_, scaler.mean_ / scaler.scale_))) / target_scale
             row = {"window": rname, "h": h, "intercept": float(raw_b)}
-            for col_name, w_val in zip(feature_cols, raw_w):
+            for col_name, w_val in zip(cols, raw_w):
                 row[col_name] = float(w_val)
-            row["sum_lag_w"] = float(sum(w for c, w in zip(feature_cols, raw_w) if c.startswith("y_lag")))
+            row["sum_lag_w"] = float(sum(w for c, w in zip(cols, raw_w) if c.startswith("y_lag")))
             rows.append(row)
     return pd.DataFrame(rows)
 
@@ -671,7 +686,7 @@ def _train_tide_single(
 
 def tune_and_evaluate_tide(
     panel: pd.DataFrame,
-    feature_cols: list[str],
+    feature_cols: list[str] | dict[str, list[str]],
     hidden_grid: Sequence[int] = (32, 64, 128),
     dropout_grid: Sequence[float] = (0.1, 0.3),
     lr_grid: Sequence[float] = (1e-3, 5e-3, 1e-2),
@@ -687,9 +702,6 @@ def tune_and_evaluate_tide(
 ) -> tuple[pd.DataFrame, dict[str, dict], pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """Tune TiDE via strictly causal temporal CV (Mean MASE), then refit a multi-seed ensemble on test."""
     dev = "cuda" if torch.cuda.is_available() else "cpu"
-    n_lags = sum(1 for c in feature_cols if c.startswith("y_lag"))
-    lag_cols = [f"y_lag{k}" for k in range(n_lags)]
-    feat_ok = panel[feature_cols].notna().all(axis=1)
     eval_windows = list(windows)
     if test_scales is None:
         test_scales = compute_test_origin_scales(panel)
@@ -697,12 +709,16 @@ def tune_and_evaluate_tide(
     # Precompute strictly causal joint CV folds for TiDE
     tide_folds = {}
     for rname in eval_windows:
+        cols = resolve_feature_cols(feature_cols, rname)
+        n_lags = sum(1 for c in cols if c.startswith("y_lag"))
+        lag_cols = [f"y_lag{k}" for k in range(n_lags)]
+        feat_ok = panel[cols].notna().all(axis=1)
         folds = []
         for vo, horizons in CV_FOLD_SPECS[rname]:
             scale_map = compute_causal_topic_scales(panel, cutoff_year=vo)
-            X_tr, L_tr, Y_tr, M_tr = _build_joint_tide_tensors(panel, feature_cols, vo, horizon=horizon, target_scale=target_scale)
+            X_tr, L_tr, Y_tr, M_tr = _build_joint_tide_tensors(panel, cols, vo, horizon=horizon, target_scale=target_scale)
             va_df = panel[(panel["year"] == vo) & feat_ok]
-            X_va = va_df[feature_cols].to_numpy(dtype=np.float32)
+            X_va = va_df[cols].to_numpy(dtype=np.float32)
             L_va = va_df[lag_cols].to_numpy(dtype=np.float32) * float(target_scale)
             tk_va = va_df["topic_key"].to_numpy()
             s_va = np.array([scale_map[str(tk)] for tk in tk_va], dtype=float)
@@ -769,11 +785,14 @@ def tune_and_evaluate_tide(
     # 2) Refit multi-seed TiDE ensemble on each regime's full causal training pool and score untouched test
     eval_rows = []
     for rname, test_mask, global_cutoff in get_regime_configs(panel, windows=eval_windows):
+        cols = resolve_feature_cols(feature_cols, rname)
+        n_lags = sum(1 for c in cols if c.startswith("y_lag"))
+        lag_cols = [f"y_lag{k}" for k in range(n_lags)]
         bp = best_params[rname]
-        X_tr, L_tr, Y_tr, M_tr = _build_joint_tide_tensors(panel, feature_cols, global_cutoff, horizon=horizon, target_scale=target_scale)
+        X_tr, L_tr, Y_tr, M_tr = _build_joint_tide_tensors(panel, cols, global_cutoff, horizon=horizon, target_scale=target_scale)
         test_df = panel[test_mask].copy()
-        assert test_df[feature_cols].notna().all().all(), f"Missing features in {rname} test set!"
-        X_te = test_df[feature_cols].to_numpy(dtype=np.float32)
+        assert test_df[cols].notna().all().all(), f"Missing features in {rname} test set!"
+        X_te = test_df[cols].to_numpy(dtype=np.float32)
         L_te = test_df[lag_cols].to_numpy(dtype=np.float32) * float(target_scale)
 
         seed_preds = []

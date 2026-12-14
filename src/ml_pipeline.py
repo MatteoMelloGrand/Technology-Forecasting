@@ -31,9 +31,28 @@ from matplotlib.patches import Patch
 
 TARGET_COL = "share"
 HORIZON = 3
-N_LAGS = 3
+N_LAGS = 5
+# Strictly causal CV-selected lag lengths per regime (L<=3 feasible in emerging; L<=5 in established/full)
+REGIME_N_LAGS: dict[str, int] = {"emerging": 2, "established": 5, "full": 5}
 WINDOWS = ("emerging", "established", "full")
 WINDOW_ORDER = pd.CategoricalDtype(categories=list(WINDOWS), ordered=True)
+
+
+def get_regime_feature_cols(
+    extra_cols: Sequence[str] | None = None,
+    regime_n_lags: dict[str, int] = REGIME_N_LAGS,
+) -> dict[str, list[str]]:
+    """Return `{window: [y_lag0..y_lag{L-1}] + extra_cols}` using per-regime CV-selected lags."""
+    extras = list(extra_cols) if extra_cols is not None else []
+    return {w: [f"y_lag{k}" for k in range(int(n_l))] + extras for w, n_l in regime_n_lags.items()}
+
+
+def resolve_feature_cols(
+    feature_cols: list[str] | dict[str, list[str]],
+    window: str,
+) -> list[str]:
+    """Resolve regime-specific feature list from either a flat list or `{window: cols}` mapping."""
+    return list(feature_cols[window]) if isinstance(feature_cols, dict) else list(feature_cols)
 
 # Tier 2 publication-derived feature groups (strictly from publication_features.ipynb)
 PUB_VENUES_COLS: list[str] = [
@@ -338,23 +357,27 @@ def compute_test_origin_scales(
 
 def summarize_panel_regimes(
     panel: pd.DataFrame,
-    feature_cols: list[str],
+    feature_cols: list[str] | dict[str, list[str]],
     horizon: int = HORIZON,
     drop_na_features: bool = True,
     windows: Iterable[str] = WINDOWS,
 ) -> None:
     """Print topic count, feature count, training sample sizes, and zero-target checks per regime."""
-    print(f"Total CS topics: {panel['topic_key'].nunique()} | Features ({len(feature_cols)}): {feature_cols}")
+    if isinstance(feature_cols, dict):
+        print(f"Total CS topics: {panel['topic_key'].nunique()} | Per-regime feature counts: { {w: len(feature_cols[w]) for w in windows} }")
+    else:
+        print(f"Total CS topics: {panel['topic_key'].nunique()} | Features ({len(feature_cols)}): {feature_cols}")
     for rname, test_mask, global_cutoff in get_regime_configs(panel, windows=windows):
+        cols = resolve_feature_cols(feature_cols, rname)
         te = panel[test_mask]
-        feat_ok = panel[feature_cols].notna().all(axis=1) if drop_na_features else pd.Series(True, index=panel.index)
+        feat_ok = panel[cols].notna().all(axis=1) if drop_na_features else pd.Series(True, index=panel.index)
         tr_counts = [
             int(((panel[f"target_year_{h}"] <= global_cutoff) & feat_ok & panel[f"y_t_plus_{h}"].notna()).sum())
             for h in range(1, horizon + 1)
         ]
         zero_te = sum(int((te[f"y_t_plus_{h}"] == 0).sum()) for h in range(1, horizon + 1))
         print(
-            f"[{rname.upper():11s}] test_topics={len(te)} | global_train_cutoff={global_cutoff} | "
+            f"[{rname.upper():11s}] n_feat={len(cols)} | test_topics={len(te)} | global_train_cutoff={global_cutoff} | "
             f"train_rows(h=1..{horizon})={tr_counts} | zero_y_true_in_test={zero_te}"
         )
 
@@ -401,7 +424,7 @@ def val_topic_metrics(
 
 def build_temporal_cv_folds(
     panel: pd.DataFrame,
-    feature_cols: list[str],
+    feature_cols: list[str] | dict[str, list[str]],
     drop_na_features: bool = True,
     fold_specs: dict[str, list[tuple[int, list[int]]]] | None = None,
     windows: Iterable[str] = WINDOWS,
@@ -414,15 +437,16 @@ def build_temporal_cv_folds(
       - Validation MASE denominators (`s_va`) are computed strictly from `year <= vo`.
     """
     specs = CV_FOLD_SPECS if fold_specs is None else fold_specs
-    feat_ok = panel[feature_cols].notna().all(axis=1) if drop_na_features else pd.Series(True, index=panel.index)
     out: dict[str, list[dict[int, dict[str, np.ndarray]]]] = {}
 
     for rname in windows:
+        cols = resolve_feature_cols(feature_cols, rname)
+        feat_ok = panel[cols].notna().all(axis=1) if drop_na_features else pd.Series(True, index=panel.index)
         folds = []
         for vo, horizons in specs[rname]:
             scale_map = compute_causal_topic_scales(panel, cutoff_year=vo)
             va_s = panel[(panel["year"] == vo) & feat_ok]
-            X_va = va_s[feature_cols].to_numpy(dtype=float)
+            X_va = va_s[cols].to_numpy(dtype=float)
             tk_va = va_s["topic_key"].to_numpy()
             s_va = np.array([scale_map[str(tk)] for tk in tk_va], dtype=float)
 
@@ -431,7 +455,7 @@ def build_temporal_cv_folds(
                 m = (panel[f"target_year_{h}"] <= vo) & feat_ok & panel[f"y_t_plus_{h}"].notna()
                 tr_s = panel[m]
                 fold_h[h] = {
-                    "X_tr": tr_s[feature_cols].to_numpy(dtype=float),
+                    "X_tr": tr_s[cols].to_numpy(dtype=float),
                     "y_tr": tr_s[f"y_t_plus_{h}"].to_numpy(dtype=float),
                     "X_va": X_va,
                     "y_va": va_s[f"y_t_plus_{h}"].to_numpy(dtype=float),
@@ -543,7 +567,7 @@ def compute_naive_baseline(
 
 def refit_and_evaluate_direct(
     panel: pd.DataFrame,
-    feature_cols: list[str],
+    feature_cols: list[str] | dict[str, list[str]],
     model_name: str,
     fit_predict_fn: Callable[[np.ndarray, np.ndarray, np.ndarray, dict, int], tuple[np.ndarray, np.ndarray]],
     best_params_by_regime: dict[str, dict],
@@ -560,17 +584,18 @@ def refit_and_evaluate_direct(
     """
     rows = []
     imp_by_regime: dict[str, pd.Series] = {}
-    feat_ok = panel[feature_cols].notna().all(axis=1) if drop_na_features else pd.Series(True, index=panel.index)
     if test_scales is None:
         test_scales = compute_test_origin_scales(panel)
     eval_windows = list(best_params_by_regime.keys()) if windows is None else list(windows)
 
     for rname, test_mask, global_cutoff in get_regime_configs(panel, windows=eval_windows):
+        cols = resolve_feature_cols(feature_cols, rname)
+        feat_ok = panel[cols].notna().all(axis=1) if drop_na_features else pd.Series(True, index=panel.index)
         test_df = panel[test_mask].copy()
         if drop_na_features:
-            assert test_df[feature_cols].notna().all().all(), f"Missing features in {rname} test set!"
-        X_te = test_df[feature_cols].to_numpy(dtype=float)
-        imp_accum = np.zeros(len(feature_cols), dtype=float)
+            assert test_df[cols].notna().all().all(), f"Missing features in {rname} test set!"
+        X_te = test_df[cols].to_numpy(dtype=float)
+        imp_accum = np.zeros(len(cols), dtype=float)
         params = best_params_by_regime[rname]
 
         for h in range(1, horizon + 1):
@@ -580,7 +605,7 @@ def refit_and_evaluate_direct(
                 & panel[f"y_t_plus_{h}"].notna()
             )
             tr_df = panel[tr_mask]
-            X_tr = tr_df[feature_cols].to_numpy(dtype=float)
+            X_tr = tr_df[cols].to_numpy(dtype=float)
             y_tr = tr_df[f"y_t_plus_{h}"].to_numpy(dtype=float)
 
             y_hat_raw, feat_imp = fit_predict_fn(X_tr, y_tr, X_te, params, h)
@@ -614,7 +639,7 @@ def refit_and_evaluate_direct(
                     "y_pred": float(yh),
                 })
 
-        imp_by_regime[rname] = pd.Series(imp_accum, index=feature_cols)
+        imp_by_regime[rname] = pd.Series(imp_accum, index=cols)
 
     eval_df, per_topic, summary_all = evaluate_predictions(
         pd.DataFrame(rows), panel=panel, feature_set=feature_set, test_scales=test_scales
