@@ -117,7 +117,7 @@ CV_FOLD_SPECS: dict[str, list[tuple[int, list[int]]]] = {
 
 
 def find_project_root(start: Path | None = None) -> Path:
-    """Locate the Technology-Forecasting project root containing `publications_data/`."""
+    """Locate the Technology-Forecasting project root containing `data/target/`."""
     base = Path.cwd() if start is None else Path(start)
     candidates = [
         base,
@@ -126,9 +126,9 @@ def find_project_root(start: Path | None = None) -> Path:
         Path(__file__).resolve().parents[1],
     ]
     for cand in candidates:
-        if (cand / "publications_data").exists():
+        if (cand / "data" / "target").exists():
             return cand
-    raise FileNotFoundError("Could not locate 'publications_data' directory.")
+    raise FileNotFoundError("Could not locate 'data/target' directory.")
 
 
 def get_results_dir(feature_set: str = "ts_only", root: Path | None = None) -> Path:
@@ -155,7 +155,7 @@ def build_base_share_panel(
     the returned `panel` by `["topic_key", "year"]` without altering row splits or targets.
     """
     if data_path is None:
-        data_path = find_project_root() / "publications_data" / "topic_share_field_2000_2025.parquet"
+        data_path = find_project_root() / "data" / "target" / "topic_share_field_2000_2025.parquet"
 
     df = (
         pd.read_parquet(data_path)
@@ -201,6 +201,7 @@ def attach_publication_features(
     pub_cols: Iterable[str],
     delta_cols: Iterable[str] = (),
     pub_path: Path | None = None,
+    m: int = 30,
 ) -> tuple[pd.DataFrame, list[str]]:
     """Merge strictly causal publication features (and optional 1-year diffs `d1_*`) onto `panel`.
 
@@ -208,7 +209,7 @@ def attach_publication_features(
     merging onto `panel` so every difference is an exact calendar-year delta `x_t - x_{t-1}`.
     """
     if pub_path is None:
-        pub_path = find_project_root() / "publications_data" / "features_from_publications_2000_2025.parquet"
+        pub_path = find_project_root() / "data" / "publication" / f"features_from_publications_m{int(m)}.parquet"
     cols = list(pub_cols)
     d_src = list(delta_cols)
     read_cols = list(dict.fromkeys(cols + d_src))
