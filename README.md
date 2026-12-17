@@ -30,7 +30,7 @@ python run.py --full    # full rerun of steps 1-7 from data/, compared with the 
 Everything in `data/` is committed, so the forecasting experiments need **no database access**.
 `run.py --full` moves the committed `results/` to `results_reference/`, executes the notebooks
 headless (executed copies go to `runs/`, the committed notebooks are not modified), runs the
-scripts, prints the largest difference to the reference tables and saves step runtimes to
+scripts, prints the mean/median MASE differences to the reference tables and saves step runtimes to
 `runs/timings.csv`. To run the steps by hand instead, open the notebooks from the repository
 root (`jupyter lab`) and run them top to bottom, in this order:
 
@@ -44,7 +44,8 @@ root (`jupyter lab`) and run them top to bottom, in this order:
 | 6 | `python scripts/lag_cv_sensitivity.py` | `data/target/` | stdout / CSV | Table VII (lag length L) |
 | 7 | `python scripts/m_sensitivity.py` | `data/publication/` | stdout / CSV | Appendix G (shrinkage m) |
 
-Steps 2–4 depend on step 1, and step 5 on steps 2–4. Use `--skip-tide` in step 5 to skip
+Each of steps 2–4 needs the outputs of the steps before it (step 4 uses the `pub_mix` and
+`pub_growth3` Level-2 models trained in step 3), and step 5 needs steps 2–4. Use `--skip-tide` in step 5 to skip
 retraining the TiDE convergence curves.
 
 **Saved outputs.** All outputs of steps 1–7 are committed in `results/` (11 MB): predictions and
@@ -55,10 +56,27 @@ directly. The Level-2 and Level-3 notebooks reuse saved outputs when they exist 
 folder in `results/` to recompute); the baseline and Level-1 notebooks always recompute.
 
 **Hardware / runtime.** CPU is enough; TiDE and TabPFN v2 use a CUDA GPU automatically if present.
-<!-- TODO: fill in measured runtimes and RAM per step -->
+Measured runtimes of `python run.py --full` on one NVIDIA A100 (40 GB), 8 CPU cores, 32 GB RAM:
+
+| Step | Runtime |
+|---|---|
+| 1 Baselines | 1 min |
+| 2 Level 1 | 9 min |
+| 3 Level 2 | 60 min |
+| 4 Level 3 | 9 min |
+| 5 Report figures (with TiDE convergence retraining) | ~5 min |
+| 6 Lag sensitivity | 34 min |
+| 7 m sensitivity | 58 min |
+| **Total** | **about 3 h** |
+
+The quick check (`python run.py`) takes under a minute on a laptop CPU.
 
 **Randomness.** Random Forest and TiDE use fixed seeds (TiDE: median of 3 seeds); TabPFN v2 is
-used zero-shot. Results may still differ in the last digit across hardware / library versions.
+used zero-shot. GPU kernels are not fully deterministic, so TiDE and TabPFN v2 vary slightly
+between machines. In a full rerun on the machine above, the baselines, Huber-Ridge and Random
+Forest matched the committed results within 0.01 mean MASE, and Table I and Table VII were
+reproduced to within 0.01. Single TiDE / TabPFN v2 configurations differed by up to 0.08 mean MASE
+(largest: TiDE with `pub_growth3` features, Full regime).
 
 ---
 

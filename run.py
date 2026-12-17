@@ -91,7 +91,7 @@ def compare_with_reference() -> None:
         cols = ["mase_mean", "mase_median"]
         new = pd.read_csv(new_p).set_index(keys)[cols]
         ref = pd.read_csv(ref_p).set_index(keys)[cols]
-        both = new.join(ref, lsuffix="_new", rsuffix="_ref", how="inner")
+        both = new.merge(ref, left_index=True, right_index=True, suffixes=("_new", "_ref"))
         for c in cols:
             both[f"{c}_diff"] = (both[f"{c}_new"] - both[f"{c}_ref"]).abs()
         worst = both[[f"{c}_diff" for c in cols]].max(axis=1)
