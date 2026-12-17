@@ -55,8 +55,9 @@ the figures. To check the report numbers without retraining, read these files or
 directly. The Level-2 and Level-3 notebooks reuse saved outputs when they exist (delete the
 folder in `results/` to recompute); the baseline and Level-1 notebooks always recompute.
 
-**Hardware / runtime.** CPU is enough; TiDE and TabPFN v2 use a CUDA GPU automatically if present.
-Measured runtimes of `python run.py --full` on one NVIDIA A100 (40 GB), 8 CPU cores, 32 GB RAM:
+**Hardware / runtime.** We ran the experiments on a GPU: TiDE and TabPFN v2 use a CUDA GPU
+automatically when one is available. Measured runtimes of `python run.py --full` on one NVIDIA
+A100 (40 GB), 8 CPU cores, 32 GB RAM:
 
 | Step | Runtime |
 |---|---|

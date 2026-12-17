@@ -2,7 +2,7 @@
 
 Usage (from the repository root):
     python run.py            quick: regenerate the report figures from the committed results/
-                             and print the Level-1 table (Table I). A few minutes, CPU only.
+                             and print the Level-1 table (Table I). Under a minute, no GPU needed.
     python run.py --full     full rerun: move the committed results/ to results_reference/,
                              execute the baseline and Level 1-3 notebooks from scratch, the
                              sensitivity scripts and the figures, then compare the new numbers
