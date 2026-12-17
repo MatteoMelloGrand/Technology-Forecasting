@@ -190,16 +190,18 @@ def plot_tier3_method_comparison(res_root: Path) -> Path:
     t3_lin = pd.read_csv(d / "tier3_vs_base_comparison.csv")
     t3_lin = t3_lin[(t3_lin["base_tier"] == "ts_only") & (t3_lin["variant"] == "+ Companies: Levels (3)")].set_index("model")
     t3_nl = pd.read_csv(d / "tier3_nonlinear_comparison.csv")
+    t3_nl = t3_nl[(t3_nl["base_tier"] == "ts_only") & (t3_nl["variant"] == "+ Companies: Levels (3)")]
     t3_rf = t3_nl[t3_nl["learner"] == "rf"].set_index("model")
     t3_tp = t3_nl[t3_nl["learner"] == "tabpfn"].set_index("model")
+    nl_col = "mase_tier" if "mase_tier" in t3_nl.columns else "nl_mase"  # older exports used nl_mase
     t3_dir = pd.read_csv(d / "tier3_direct_comparison.csv")
     t3_dir = t3_dir[t3_dir["method"] == "Direct Full-Seq + Flag (Levels 3)"].set_index("model")
 
     series = [
         ("Level 1 (Shares Only)",      [float(t3_lin.loc[m, "mase_base"]) for m in MODELS], "#6e7c8c"),
         ("2-Stage Huber-Ridge (Used)", [float(t3_lin.loc[m, "mase_tier"]) for m in MODELS], "#2ca02c"),
-        ("2-Stage Shallow L1 RF",      [float(t3_rf.loc[m, "nl_mase"])    for m in MODELS], "#17becf"),
-        ("2-Stage TabPFN v2",          [float(t3_tp.loc[m, "nl_mase"])    for m in MODELS], "#9467bd"),
+        ("2-Stage Shallow L1 RF",      [float(t3_rf.loc[m, nl_col])      for m in MODELS], "#17becf"),
+        ("2-Stage TabPFN v2",          [float(t3_tp.loc[m, nl_col])      for m in MODELS], "#9467bd"),
         ("Direct Full-Seq + Flag",     [float(t3_dir.loc[m, "mase_tier"]) for m in MODELS], "#f28e2b"),
     ]
 
