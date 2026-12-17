@@ -34,15 +34,15 @@ scripts, prints the mean/median MASE differences to the reference tables and sav
 `runs/timings.csv`. To run the steps by hand instead, open the notebooks from the repository
 root (`jupyter lab`) and run them top to bottom, in this order:
 
-| Step | Notebook / script | Reads | Writes | Report |
-|---|---|---|---|---|
-| 1 | `notebooks/baselines_share.ipynb` | `data/target/` | `results/share/` | Table I (Naive, AutoETS, Holt, ARIMA) |
-| 2 | `notebooks/ml_models_share.ipynb` (Level 1) | `data/target/`, `results/share/` | `results/ml_share/ts_only/` | Table I, IX, X |
-| 3 | `notebooks/ml_models_share_tier2.ipynb` (Level 2) | `data/publication/features_from_publications_m30.parquet` | `results/ml_share/pub_*/` | Fig. 1 (left), Fig. 7 |
-| 4 | `notebooks/ml_models_share_tier3.ipynb` (Level 3) | `data/companies/company_features_2020_2025.parquet` | `results/ml_share/tier3/` | Fig. 1 (right), Fig. 8, 9 |
-| 5 | `python scripts/generate_report_figures.py` | `results/ml_share/` | report figures (PNG, 300 dpi) | Fig. 1, 6, 8, 9 |
-| 6 | `python scripts/lag_cv_sensitivity.py` | `data/target/` | stdout / CSV | Table VII (lag length L) |
-| 7 | `python scripts/m_sensitivity.py` | `data/publication/` | stdout / CSV | Appendix G (shrinkage m) |
+| Step | Notebook / script | Reads | Writes |
+|---|---|---|---|
+| 1 | `notebooks/baselines_share.ipynb` | `data/target/` | `results/share/` |
+| 2 | `notebooks/ml_models_share.ipynb` (Level 1) | `data/target/`, `results/share/` | `results/ml_share/ts_only/` |
+| 3 | `notebooks/ml_models_share_tier2.ipynb` (Level 2) | `data/publication/features_from_publications_m30.parquet` | `results/ml_share/pub_*/` |
+| 4 | `notebooks/ml_models_share_tier3.ipynb` (Level 3) | `data/companies/company_features_2020_2025.parquet` | `results/ml_share/tier3/` |
+| 5 | `python scripts/generate_report_figures.py` | `results/ml_share/` | report figures (PNG, 300 dpi) |
+| 6 | `python scripts/lag_cv_sensitivity.py` | `data/target/` | stdout / CSV |
+| 7 | `python scripts/m_sensitivity.py` | `data/publication/` | stdout / CSV |
 
 Each of steps 2–4 needs the outputs of the steps before it (step 4 uses the `pub_mix` and
 `pub_growth3` Level-2 models trained in step 3), and step 5 needs steps 2–4. Use `--skip-tide` in step 5 to skip
@@ -117,17 +117,17 @@ The folder `big_data/` is git-ignored. Nothing in it is needed for the forecasti
   contains everything Levels 1–3 need: per-company topic ratings and the 150 validation labels
   (without names or purposes), yearly counts per topic, and the company features.
 
-| Order | Notebook | Output (committed) | Report |
-|---|---|---|---|
-| A1 | `notebooks/building target feature/build_cs_raw.ipynb` | `data/topics/topic_taxonomy.parquet`, `data/cs_raw/{2000..2025}.parquet` | §II |
-| A2 | `keyword_filtering.ipynb` (run from the repo root; inputs and outputs in `data/keywords/`: the database query result in `cs_keywords_raw.parquet` (3,020 topic–keyword pairs with company counts), Qwen labels for all pairs in `cs_keywords_labeled.parquet`, human labels in `eval_binary_blind.csv`; with these files the notebook runs from cell 12 without database access, and the evaluation and final export also without a GPU) | `data/keywords/cs_keywords_filtered.parquet` (1,600 topic–keyword pairs, 292 topics) | §II, App. E |
-| A3 | `notebooks/building target feature/build_publications_final.ipynb` | `big_data/publications_final_2000_2025.parquet` (OpenAlex cleaning; `FETCH=False` rebuilds from cached responses) | §II-A, App. A |
-| A4 | `notebooks/building target feature/target_topic_shares_field.ipynb` | `data/target/topic_share_field_2000_2025.parquet` (**forecasting target**) | Eq. (1) |
-| A5 | `notebooks/publications/publication_features.ipynb` | `data/publication/features_from_publications_m{0,30,100}.parquet` | §II-B, App. D |
-| B1 | `notebooks/companies/01_company_analysis.ipynb` (+ `shab_details.py`) | SHAB registration dates, TMM–SHAB match (private) | App. F |
-| B2 | `notebooks/companies/02_company_topic_matching.ipynb` (prompts in `prompts/`) | `data/companies/company_topic_ratings_292.parquet`, `company_counts_2019_2025.parquet`, `validation_labels_150.csv` | §II-B, App. F |
-| B3 | `notebooks/companies/03_company_features.ipynb` | `data/companies/company_features_2020_2025.parquet` | Eq. (4) |
-| V | `notebooks/visualisations/*.ipynb` | figures for App. A–C; `data/institutions/*` OpenAlex samples | Fig. 2–5 |
+| Order | Notebook | Output (committed) |
+|---|---|---|
+| A1 | `notebooks/building target feature/build_cs_raw.ipynb` | `data/topics/topic_taxonomy.parquet`, `data/cs_raw/{2000..2025}.parquet` |
+| A2 | `keyword_filtering.ipynb` (run from the repo root; inputs and outputs in `data/keywords/`: the database query result in `cs_keywords_raw.parquet` (3,020 topic–keyword pairs with company counts), Qwen labels for all pairs in `cs_keywords_labeled.parquet`, human labels in `eval_binary_blind.csv`; with these files the notebook runs from cell 12 without database access, and the evaluation and final export also without a GPU) | `data/keywords/cs_keywords_filtered.parquet` (1,600 topic–keyword pairs, 292 topics) |
+| A3 | `notebooks/building target feature/build_publications_final.ipynb` | `big_data/publications_final_2000_2025.parquet` (OpenAlex cleaning; `FETCH=False` rebuilds from cached responses) |
+| A4 | `notebooks/building target feature/target_topic_shares_field.ipynb` | `data/target/topic_share_field_2000_2025.parquet` (**forecasting target**) |
+| A5 | `notebooks/publications/publication_features.ipynb` | `data/publication/features_from_publications_m{0,30,100}.parquet` |
+| B1 | `notebooks/companies/01_company_analysis.ipynb` (+ `shab_details.py`) | SHAB registration dates, TMM–SHAB match (private) |
+| B2 | `notebooks/companies/02_company_topic_matching.ipynb` (prompts in `prompts/`) | `data/companies/company_topic_ratings_292.parquet`, `company_counts_2019_2025.parquet`, `validation_labels_150.csv` |
+| B3 | `notebooks/companies/03_company_features.ipynb` | `data/companies/company_features_2020_2025.parquet` |
+| V | `notebooks/visualisations/*.ipynb` | figures for App. A–C; `data/institutions/*` OpenAlex samples |
 
 ---
 
