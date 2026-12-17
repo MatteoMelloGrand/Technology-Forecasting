@@ -121,8 +121,8 @@ def main() -> None:
         for nb in NOTEBOOKS:
             execute_notebook(nb, timings)
         for script in SCRIPTS:
-            run_step(script[0], [sys.executable, *script], timings)
-        run_step("report figures", [sys.executable, "scripts/generate_report_figures.py"], timings)
+            run_step(script[0], [sys.executable, "-u", *script], timings)  # -u: live progress in logs
+        run_step("report figures", [sys.executable, "-u", "scripts/generate_report_figures.py"], timings)
     else:
         run_step("report figures (from saved results)",
                  [sys.executable, "scripts/generate_report_figures.py", "--skip-tide"], timings)
