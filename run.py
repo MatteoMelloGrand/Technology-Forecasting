@@ -38,7 +38,7 @@ NOTEBOOKS = [  # executed in this order; each step reads the outputs of the prev
     "notebooks/ml_models_share_tier3.ipynb",  # Level 3 (two-stage company residual model)
 ]
 SCRIPTS = [
-    ["scripts/lag_cv_sensitivity.py"],        # Table VII
+    ["scripts/lag_cv_sensitivity.py"],        # Appendix G, lag sweep
     ["scripts/m_sensitivity.py"],             # Appendix G, m sweep
 ]
 SUMMARIES = {  # tables compared after a full run: file -> key columns identifying a row

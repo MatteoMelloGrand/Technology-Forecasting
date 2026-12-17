@@ -75,8 +75,8 @@ The quick check (`python run.py`) takes under a minute on a laptop CPU.
 **Randomness.** Random Forest and TiDE use fixed seeds (TiDE: median of 3 seeds); TabPFN v2 is
 used zero-shot. GPU kernels are not fully deterministic, so TiDE and TabPFN v2 vary slightly
 between machines. In a full rerun on the machine above, the baselines, Huber-Ridge and Random
-Forest matched the committed results within 0.01 mean MASE, and Table I and Table VII were
-reproduced to within 0.01. Single TiDE / TabPFN v2 configurations differed by up to 0.08 mean MASE
+Forest matched the committed results within 0.01 mean MASE, and the Level-1 table (Table I) and the lag
+sensitivity table were reproduced to within 0.01. Single TiDE / TabPFN v2 configurations differed by up to 0.08 mean MASE
 (largest: TiDE with `pub_growth3` features, Full regime).
 
 ---
@@ -160,8 +160,8 @@ keyword_filtering.ipynb   step A2
   renormalised to sum to 1.
 - **Regimes:** train ≤2007/≤2016/≤2022, test the next 3 years; direct multi-horizon h ∈ {1,2,3}.
 - **Tuning:** lag length L and hyper-parameters chosen on validation Mean MASE with 2 causal
-  temporal folds inside each training window (folds in report Table VI, grids Table VIII,
-  selected values Table IX). Selected: L = 2 (Emerging), L = 5 (Established, Full); m = 30.
+  temporal folds inside each training window (folds, grids and selected values in report
+  Appendix G). Selected: L = 2 (Emerging), L = 5 (Established, Full); m = 30.
 - **Metric:** MASE with a strictly causal in-sample Naive scale; RMSE and MAPE as secondary.
 - **Level 3:** Stage 1 = Level-1 model; Stage 2 = Huber-Ridge on the annualised MASE-scaled
   residual, trained on 2020–2021 out-of-fold residuals.

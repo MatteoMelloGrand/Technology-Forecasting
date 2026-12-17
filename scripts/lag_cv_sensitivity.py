@@ -1,6 +1,6 @@
 """Level-1 autoregressive lag-window temporal CV sweep (L in {1, 2, 3, 4, 5}).
 
-Reproduces the lag-length cross-validation table reported in Appendix G (Table VII):
+Reproduces the lag-length cross-validation table reported in Appendix G:
 - Emerging (train 2000-2007): L >= 4 drops h=2 in Fold 1; CV selects L=2.
 - Established (2000-2016) & Full (2000-2022): all four models select L=5.
 """
