@@ -23,7 +23,7 @@ from typing import Sequence
 
 # Configure workspace model/data cache directories BEFORE importing tabpfn
 # so local checkpoints load offline without writing to user-home folders.
-_CACHE_ROOT = Path(__file__).resolve().parents[2] / ".cache"
+_CACHE_ROOT = Path(__file__).resolve().parents[1] / ".cache"  # repo-root/.cache (git-ignored)
 os.environ.setdefault("SKRUB_DATA_DIRECTORY", str(_CACHE_ROOT / "skrub"))
 os.environ.setdefault("HF_HOME", str(_CACHE_ROOT / "hf"))
 os.environ.setdefault("TABPFN_MODEL_CACHE_DIR", str(_CACHE_ROOT / "tabpfn"))

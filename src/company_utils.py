@@ -2,7 +2,7 @@
 
 Paths
 -----
-ROOT      repository root (the folder that contains `publications_data/`)
+ROOT      repository root (the folder that contains `src/` and `data/`)
 PUBLIC    data/companies/        small, anonymised files that are committed
 PRIVATE   big_data/companies/    raw TMM / SHAB extracts with names and purposes,
                                  never committed (big_data/ is in .gitignore).
@@ -48,9 +48,7 @@ PRIVATE.mkdir(parents=True, exist_ok=True)
 KW_FILE = next((p for p in [ROOT / "data" / "keywords" / "cs_keywords_filtered.parquet",
                             ROOT / "cs_keywords_filtered.parquet"] if p.exists()),
                ROOT / "cs_keywords_filtered.parquet")
-TARGET_FILE = next((p for p in [ROOT / "data" / "target" / "topic_share_field_2000_2025.parquet",
-                                ROOT / "publications_data" / "topic_share_field_2000_2025.parquet"] if p.exists()),
-                   ROOT / "data" / "target" / "topic_share_field_2000_2025.parquet")
+TARGET_FILE = ROOT / "data" / "target" / "topic_share_field_2000_2025.parquet"
 
 
 # ---------- database ----------
