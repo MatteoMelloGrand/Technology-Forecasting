@@ -41,12 +41,13 @@ SCRIPTS = [
     ["scripts/lag_cv_sensitivity.py"],        # Table VII
     ["scripts/m_sensitivity.py"],             # Appendix G, m sweep
 ]
-SUMMARIES = {  # tables compared after a full run: file -> key columns
+SUMMARIES = {  # tables compared after a full run: file -> key columns identifying a row
     "share/share_benchmark_summary.csv": ["window", "model"],
     "ml_share/ts_only/tier1_summary_292.csv": ["window", "model"],
-    "ml_share/tier2_6col_summary.csv": None,
-    "ml_share/tier3/tier3_summary_full.csv": None,
+    "ml_share/tier2_6col_summary.csv": ["window", "model", "feature_set"],
+    "ml_share/tier3/tier3_summary_full.csv": ["base_tier", "variant_tag", "model"],
 }
+TOLERANCE = 0.01  # MASE differences above this are listed row by row
 
 
 def run_step(name: str, cmd: list[str], timings: list[tuple[str, float]]) -> None:
@@ -78,7 +79,7 @@ def print_table_one() -> None:
 
 
 def compare_with_reference() -> None:
-    """Print the largest absolute difference between new and reference summary tables."""
+    """Compare mean/median MASE of the new and reference summary tables, row by row on keys."""
     import pandas as pd
 
     print("\n=== Comparison with the committed results (results_reference/) ===")
@@ -87,15 +88,18 @@ def compare_with_reference() -> None:
         if not (new_p.exists() and ref_p.exists()):
             print(f"{rel}: missing ({'new' if not new_p.exists() else 'reference'})")
             continue
-        new, ref = pd.read_csv(new_p), pd.read_csv(ref_p)
-        if keys:
-            new, ref = new.set_index(keys).sort_index(), ref.set_index(keys).sort_index()
-        num = [c for c in ref.select_dtypes("number").columns if c in new.columns]
-        if new.shape != ref.shape or not num:
-            print(f"{rel}: shapes differ {new.shape} vs {ref.shape}")
-            continue
-        diff = (new[num].reset_index(drop=True) - ref[num].reset_index(drop=True)).abs().max().max()
-        print(f"{rel}: max |difference| = {diff:.4g}")
+        cols = ["mase_mean", "mase_median"]
+        new = pd.read_csv(new_p).set_index(keys)[cols]
+        ref = pd.read_csv(ref_p).set_index(keys)[cols]
+        both = new.join(ref, lsuffix="_new", rsuffix="_ref", how="inner")
+        for c in cols:
+            both[f"{c}_diff"] = (both[f"{c}_new"] - both[f"{c}_ref"]).abs()
+        worst = both[[f"{c}_diff" for c in cols]].max(axis=1)
+        print(f"{rel}: {len(both)} rows matched ({len(new)} new, {len(ref)} reference), "
+              f"max |MASE difference| = {worst.max():.4f}")
+        off = both[worst > TOLERANCE]
+        if len(off):
+            print(off.round(4).to_string())
 
 
 def main() -> None:
