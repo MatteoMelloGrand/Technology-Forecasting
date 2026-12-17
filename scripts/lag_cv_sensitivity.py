@@ -20,6 +20,7 @@ import src.ml_pipeline as mp
 
 
 def main() -> None:
+    """Run the lag-length sweep for every regime and model and save the validation table."""
     rows = []
     for L in [1, 2, 3, 4, 5]:
         windows = ("emerging", "established", "full") if L <= 4 else ("established", "full")

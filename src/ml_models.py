@@ -489,6 +489,7 @@ def _build_tide_module(
       - Global Linear Residual Skip Highway: Linear(n_lags -> H) directly on raw scaled lags
     """
     class ResBlock(nn.Module):
+        """TiDE residual block: Linear-ReLU-Linear with dropout, a linear skip connection and LayerNorm."""
         def __init__(self, in_dim: int, hidden: int, out_dim: int, drop: float):
             super().__init__()
             self.fc1 = nn.Linear(in_dim, hidden)
@@ -499,10 +500,16 @@ def _build_tide_module(
             self.norm = nn.LayerNorm(out_dim) if out_dim > 1 else nn.Identity()
 
         def forward(self, x: torch.Tensor) -> torch.Tensor:
+            """Apply the block to a batch of shape (n, in_dim)."""
             h = self.drop(self.fc2(self.act(self.fc1(x))))
             return self.norm(h + self.skip(x))
 
     class TiDEModel(nn.Module):
+        """TiDE encoder-decoder (Das et al., 2023) for direct multi-horizon forecasts.
+
+        Optional covariate projection, residual encoder/decoder blocks and a linear skip path
+        from the scaled lags to the H horizon outputs.
+        """
         def __init__(self):
             super().__init__()
             self.n_lags = n_lags
@@ -547,6 +554,7 @@ def _build_tide_module(
                 self.linear_skip.bias.zero_()
 
         def forward(self, x_std: torch.Tensor, y_lags_scaled: torch.Tensor) -> torch.Tensor:
+            """Map standardised features and scaled lags to predictions for all horizons."""
             if self.cov_proj is not None:
                 lags_std = x_std[:, :self.n_lags]
                 covs_std = x_std[:, self.n_lags:]

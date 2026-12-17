@@ -22,6 +22,7 @@ import src.ml_pipeline as mp
 
 
 def main() -> None:
+    """Run the m-shrinkage sweep over publication feature groups and save the validation table."""
     t0 = time.time()
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     base_panel, _ = mp.build_base_share_panel()

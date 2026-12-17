@@ -19,12 +19,20 @@ Monitoring) warehouse of the Cyber-Defence Campus, cleaned against the OpenAlex 
 ```bash
 git clone https://github.com/MatteoMelloGrand/Technology-Forecasting.git
 cd Technology-Forecasting
-python3.11 -m venv .venv && source .venv/bin/activate
+python3.12 -m venv .venv && source .venv/bin/activate     # Python >= 3.12 (numpy 2.5 needs it)
 pip install -r requirements.txt
+# GPU (optional): pip install torch==2.11.0 --index-url https://download.pytorch.org/whl/cu128
+
+python run.py           # quick check: report figures from the committed results/ + Table I (~1 min)
+python run.py --full    # full rerun of steps 1-7 from data/, compared with the committed results
 ```
 
 Everything in `data/` is committed, so the forecasting experiments need **no database access**.
-Run the notebooks below from the repository root (`jupyter lab`), top to bottom, in this order:
+`run.py --full` moves the committed `results/` to `results_reference/`, executes the notebooks
+headless (executed copies go to `runs/`, the committed notebooks are not modified), runs the
+scripts, prints the largest difference to the reference tables and saves step runtimes to
+`runs/timings.csv`. To run the steps by hand instead, open the notebooks from the repository
+root (`jupyter lab`) and run them top to bottom, in this order:
 
 | Step | Notebook / script | Reads | Writes | Report |
 |---|---|---|---|---|

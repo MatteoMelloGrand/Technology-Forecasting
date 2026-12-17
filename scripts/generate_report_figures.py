@@ -369,6 +369,7 @@ def plot_tide_convergence(res_root: Path) -> Path:
 
 
 def main() -> None:
+    """Parse arguments and write all report figures into results/ml_share/."""
     parser = argparse.ArgumentParser(description="Generate 300-DPI IEEE report figures.")
     parser.add_argument("--skip-tide", action="store_true", help="Skip retraining TiDE convergence curves.")
     args = parser.parse_args()

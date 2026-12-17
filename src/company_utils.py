@@ -27,6 +27,7 @@ import pandas as pd
 
 
 def find_root(start: Path | None = None) -> Path:
+    """Return the repository root: the first folder, from `start` (default: cwd) upwards, that contains src/company_utils.py."""
     base = Path.cwd() if start is None else Path(start)
     for cand in [base, *base.parents, Path(__file__).resolve().parents[1]]:
         if (cand / "src" / "company_utils.py").exists():
@@ -79,6 +80,7 @@ def q(sql: str) -> pd.DataFrame:
 
 
 def sql_array(values) -> str:
+    """Format values as a PostgreSQL text array literal, e.g. ['a', 'b'] -> ARRAY['a','b']."""
     return "ARRAY[" + ",".join(f"'{v}'" for v in values) + "]"
 
 
@@ -101,6 +103,7 @@ def load_or_build(path, build, refresh: bool = False):
 
 # ---------- small helpers ----------
 def add_year(df: pd.DataFrame, col: str = "journal_date") -> pd.DataFrame:
+    """Return a copy of df with a `year` column taken from the date column `col`."""
     return df.assign(year=pd.to_datetime(df[col]).dt.year)
 
 
