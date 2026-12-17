@@ -1,0 +1,117 @@
+base_tier,variant,model,feature,coef
+ts_only,+ Companies: Levels (3),HuberRidge,log_cshare,-0.08037706524339946
+ts_only,+ Companies: Levels (3),HuberRidge,over_research,0.17854375746837003
+ts_only,+ Companies: Levels (3),HuberRidge,log_soft_cshare,0.05164519096816027
+ts_only,+ Companies: Levels (3),RandomForest,log_cshare,0.08284487706350965
+ts_only,+ Companies: Levels (3),RandomForest,over_research,-0.023558437949093194
+ts_only,+ Companies: Levels (3),RandomForest,log_soft_cshare,0.061749445009897444
+ts_only,+ Companies: Levels (3),TiDE,log_cshare,-0.009624623543844456
+ts_only,+ Companies: Levels (3),TiDE,over_research,0.06240420331276112
+ts_only,+ Companies: Levels (3),TiDE,log_soft_cshare,0.09570645044510064
+ts_only,+ Companies: Levels (3),TabPFN_v2,log_cshare,-0.07371787416524724
+ts_only,+ Companies: Levels (3),TabPFN_v2,over_research,0.1386886510038366
+ts_only,+ Companies: Levels (3),TabPFN_v2,log_soft_cshare,0.07939979005488385
+ts_only,+ Companies: All (4),HuberRidge,log_cshare,0.018591141131156952
+ts_only,+ Companies: All (4),HuberRidge,over_research,0.10950896603937513
+ts_only,+ Companies: All (4),HuberRidge,log_soft_cshare,0.047326971422003414
+ts_only,+ Companies: All (4),HuberRidge,cshare_growth,-0.08712796432387844
+ts_only,+ Companies: All (4),RandomForest,log_cshare,0.03931221685337031
+ts_only,+ Companies: All (4),RandomForest,over_research,0.0813478666805692
+ts_only,+ Companies: All (4),RandomForest,log_soft_cshare,0.05356963046822029
+ts_only,+ Companies: All (4),RandomForest,cshare_growth,-0.08091503125903919
+ts_only,+ Companies: All (4),TiDE,log_cshare,0.03972039615275012
+ts_only,+ Companies: All (4),TiDE,over_research,0.05649250714580776
+ts_only,+ Companies: All (4),TiDE,log_soft_cshare,0.05525265897799561
+ts_only,+ Companies: All (4),TiDE,cshare_growth,-0.0839258706051665
+ts_only,+ Companies: All (4),TabPFN_v2,log_cshare,0.014860120798519394
+ts_only,+ Companies: All (4),TabPFN_v2,over_research,0.0448483547660225
+ts_only,+ Companies: All (4),TabPFN_v2,log_soft_cshare,0.02530511932109615
+ts_only,+ Companies: All (4),TabPFN_v2,cshare_growth,-0.031360004513985025
+ts_only,+ Pub Control: Growth3,HuberRidge,growth3_soft,0.09698224026259286
+ts_only,+ Pub Control: Growth3,RandomForest,growth3_soft,0.20391582927648058
+ts_only,+ Pub Control: Growth3,TiDE,growth3_soft,0.14633706697083873
+ts_only,+ Pub Control: Growth3,TabPFN_v2,growth3_soft,0.05868745404998306
+ts_only,+ Pub Control: Mix (7),HuberRidge,article_rel,0.10756897427185855
+ts_only,+ Pub Control: Mix (7),HuberRidge,conference_rel,-0.07180935601687724
+ts_only,+ Pub Control: Mix (7),HuberRidge,preprint_rel,0.06693269304241244
+ts_only,+ Pub Control: Mix (7),HuberRidge,other_rel,-0.09629090975228623
+ts_only,+ Pub Control: Mix (7),HuberRidge,review_per_research,-0.04678102115963317
+ts_only,+ Pub Control: Mix (7),HuberRidge,book_rel,-0.14139013132563036
+ts_only,+ Pub Control: Mix (7),HuberRidge,dissertation_rel,0.042950481353475664
+ts_only,+ Pub Control: Mix (7),RandomForest,article_rel,0.13243964001893913
+ts_only,+ Pub Control: Mix (7),RandomForest,conference_rel,-0.06078939900948049
+ts_only,+ Pub Control: Mix (7),RandomForest,preprint_rel,0.06139045550718021
+ts_only,+ Pub Control: Mix (7),RandomForest,other_rel,-0.0871023781299238
+ts_only,+ Pub Control: Mix (7),RandomForest,review_per_research,-0.0029953994350593737
+ts_only,+ Pub Control: Mix (7),RandomForest,book_rel,-0.13823056259064154
+ts_only,+ Pub Control: Mix (7),RandomForest,dissertation_rel,-0.019476085497789338
+ts_only,+ Pub Control: Mix (7),TiDE,article_rel,0.11594241551148982
+ts_only,+ Pub Control: Mix (7),TiDE,conference_rel,-0.050883785531393125
+ts_only,+ Pub Control: Mix (7),TiDE,preprint_rel,0.05116304447222447
+ts_only,+ Pub Control: Mix (7),TiDE,other_rel,-0.11089792898705246
+ts_only,+ Pub Control: Mix (7),TiDE,review_per_research,-0.03975842037109973
+ts_only,+ Pub Control: Mix (7),TiDE,book_rel,-0.1490220899695642
+ts_only,+ Pub Control: Mix (7),TiDE,dissertation_rel,0.023077518827696104
+ts_only,+ Pub Control: Mix (7),TabPFN_v2,article_rel,0.13257557054222985
+ts_only,+ Pub Control: Mix (7),TabPFN_v2,conference_rel,-0.09403257570935376
+ts_only,+ Pub Control: Mix (7),TabPFN_v2,preprint_rel,0.016260560956129752
+ts_only,+ Pub Control: Mix (7),TabPFN_v2,other_rel,-0.08234827501472584
+ts_only,+ Pub Control: Mix (7),TabPFN_v2,review_per_research,-0.03823672728742356
+ts_only,+ Pub Control: Mix (7),TabPFN_v2,book_rel,-0.148501035365916
+ts_only,+ Pub Control: Mix (7),TabPFN_v2,dissertation_rel,0.02966474272279352
+pub_mix,+ Companies: Levels (3),HuberRidge,log_cshare,-0.05073137115840075
+pub_mix,+ Companies: Levels (3),HuberRidge,over_research,0.1628596660220357
+pub_mix,+ Companies: Levels (3),HuberRidge,log_soft_cshare,-0.004600461105849957
+pub_mix,+ Companies: Levels (3),RandomForest,log_cshare,0.12453964381784122
+pub_mix,+ Companies: Levels (3),RandomForest,over_research,-0.05315133467347092
+pub_mix,+ Companies: Levels (3),RandomForest,log_soft_cshare,0.07547221342769592
+pub_mix,+ Companies: Levels (3),TiDE,log_cshare,-0.03441254124488391
+pub_mix,+ Companies: Levels (3),TiDE,over_research,0.18316242235301292
+pub_mix,+ Companies: Levels (3),TiDE,log_soft_cshare,0.0432249221635979
+pub_mix,+ Companies: Levels (3),TabPFN_v2,log_cshare,-0.08678573490188887
+pub_mix,+ Companies: Levels (3),TabPFN_v2,over_research,0.1725602056400238
+pub_mix,+ Companies: Levels (3),TabPFN_v2,log_soft_cshare,0.06495730808391614
+pub_mix,+ Companies: All (4),HuberRidge,log_cshare,0.010350460525004906
+pub_mix,+ Companies: All (4),HuberRidge,over_research,0.05142316286192622
+pub_mix,+ Companies: All (4),HuberRidge,log_soft_cshare,0.025573465302483857
+pub_mix,+ Companies: All (4),HuberRidge,cshare_growth,-0.03606899939401318
+pub_mix,+ Companies: All (4),RandomForest,log_cshare,0.03995743338397205
+pub_mix,+ Companies: All (4),RandomForest,over_research,0.06939916979017519
+pub_mix,+ Companies: All (4),RandomForest,log_soft_cshare,0.06251225405084941
+pub_mix,+ Companies: All (4),RandomForest,cshare_growth,-0.0772983196136245
+pub_mix,+ Companies: All (4),TiDE,log_cshare,0.01870274991818872
+pub_mix,+ Companies: All (4),TiDE,over_research,0.14243902342111361
+pub_mix,+ Companies: All (4),TiDE,log_soft_cshare,0.0671572816773584
+pub_mix,+ Companies: All (4),TiDE,cshare_growth,-0.09688353666854249
+pub_mix,+ Companies: All (4),TabPFN_v2,log_cshare,0.008373327810441013
+pub_mix,+ Companies: All (4),TabPFN_v2,over_research,0.021888209771548435
+pub_mix,+ Companies: All (4),TabPFN_v2,log_soft_cshare,0.013875321868214906
+pub_mix,+ Companies: All (4),TabPFN_v2,cshare_growth,-0.01197393096241207
+pub_growth3,+ Companies: Levels (3),HuberRidge,log_cshare,-0.18972137517648058
+pub_growth3,+ Companies: Levels (3),HuberRidge,over_research,0.27633430646344703
+pub_growth3,+ Companies: Levels (3),HuberRidge,log_soft_cshare,0.11301079661401431
+pub_growth3,+ Companies: Levels (3),RandomForest,log_cshare,0.06703967592016735
+pub_growth3,+ Companies: Levels (3),RandomForest,over_research,-3.7719707825911764e-05
+pub_growth3,+ Companies: Levels (3),RandomForest,log_soft_cshare,0.06528405661132737
+pub_growth3,+ Companies: Levels (3),TiDE,log_cshare,-0.035973160885059245
+pub_growth3,+ Companies: Levels (3),TiDE,over_research,0.15025969691934685
+pub_growth3,+ Companies: Levels (3),TiDE,log_soft_cshare,0.07569327328054413
+pub_growth3,+ Companies: Levels (3),TabPFN_v2,log_cshare,-0.11600914521430895
+pub_growth3,+ Companies: Levels (3),TabPFN_v2,over_research,0.1903728858428388
+pub_growth3,+ Companies: Levels (3),TabPFN_v2,log_soft_cshare,0.08061104614677912
+pub_growth3,+ Companies: All (4),HuberRidge,log_cshare,-0.03181997693727207
+pub_growth3,+ Companies: All (4),HuberRidge,over_research,0.26460293017205627
+pub_growth3,+ Companies: All (4),HuberRidge,log_soft_cshare,0.05585253205657621
+pub_growth3,+ Companies: All (4),HuberRidge,cshare_growth,-0.16112692264574327
+pub_growth3,+ Companies: All (4),RandomForest,log_cshare,0.038161938978178364
+pub_growth3,+ Companies: All (4),RandomForest,over_research,0.08515606749635622
+pub_growth3,+ Companies: All (4),RandomForest,log_soft_cshare,0.05381702821240565
+pub_growth3,+ Companies: All (4),RandomForest,cshare_growth,-0.08327432859580962
+pub_growth3,+ Companies: All (4),TiDE,log_cshare,0.023025953753184905
+pub_growth3,+ Companies: All (4),TiDE,over_research,0.1369424476432571
+pub_growth3,+ Companies: All (4),TiDE,log_soft_cshare,0.07297876532004079
+pub_growth3,+ Companies: All (4),TiDE,cshare_growth,-0.097730038813239
+pub_growth3,+ Companies: All (4),TabPFN_v2,log_cshare,0.012256984098048188
+pub_growth3,+ Companies: All (4),TabPFN_v2,over_research,0.04970852396386406
+pub_growth3,+ Companies: All (4),TabPFN_v2,log_soft_cshare,0.02432215923129911
+pub_growth3,+ Companies: All (4),TabPFN_v2,cshare_growth,-0.034127720546945024

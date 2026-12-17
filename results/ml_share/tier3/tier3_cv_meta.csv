@@ -1,0 +1,33 @@
+base_tier,variant,model,cv_mode,n_oof_rows,best_alpha,best_epsilon,val_mase_base,val_mase_best,selected_nonzero
+ts_only,+ Companies: Levels (3),HuberRidge,temporal_2020_to_2021,876,0.1,1.35,2.158233392751786,2.1507018220016034,True
+ts_only,+ Companies: Levels (3),RandomForest,temporal_2020_to_2021,876,0.1,1.35,2.258917979812464,2.2164808916235152,True
+ts_only,+ Companies: Levels (3),TiDE,temporal_2020_to_2021,876,0.1,1.35,2.1793317823443576,2.157975709727689,True
+ts_only,+ Companies: Levels (3),TabPFN_v2,temporal_2020_to_2021,876,0.1,1.35,2.1633647063568473,2.1420367589692306,True
+ts_only,+ Companies: All (4),HuberRidge,5fold_cross_topic_2021,292,300.0,1.35,1.7038889211705903,1.6962859506361312,True
+ts_only,+ Companies: All (4),RandomForest,5fold_cross_topic_2021,292,300.0,1.35,1.7768178445753273,1.7708038633076073,True
+ts_only,+ Companies: All (4),TiDE,5fold_cross_topic_2021,292,300.0,1.35,1.7137622850407572,1.7071391823336761,True
+ts_only,+ Companies: All (4),TabPFN_v2,5fold_cross_topic_2021,292,1000.0,1.35,1.7045932234530117,1.7024239558335597,True
+ts_only,+ Pub Control: Growth3,HuberRidge,temporal_2020_to_2021,876,300.0,1.75,2.158233392751786,2.1501137878981975,True
+ts_only,+ Pub Control: Growth3,RandomForest,temporal_2020_to_2021,876,100.0,1.75,2.258917979812464,2.2312196999330562,True
+ts_only,+ Pub Control: Growth3,TiDE,temporal_2020_to_2021,876,100.0,1.75,2.1793317823443576,2.156117816329467,True
+ts_only,+ Pub Control: Growth3,TabPFN_v2,temporal_2020_to_2021,876,300.0,1.35,2.1633647063568473,2.159997500770862,True
+ts_only,+ Pub Control: Mix (7),HuberRidge,temporal_2020_to_2021,876,300.0,1.75,2.158233392751786,2.1299083711170583,True
+ts_only,+ Pub Control: Mix (7),RandomForest,temporal_2020_to_2021,876,300.0,1.75,2.258917979812464,2.2219091240402644,True
+ts_only,+ Pub Control: Mix (7),TiDE,temporal_2020_to_2021,876,300.0,1.75,2.1793317823443576,2.1352428511917436,True
+ts_only,+ Pub Control: Mix (7),TabPFN_v2,temporal_2020_to_2021,876,300.0,1.75,2.1633647063568473,2.1239952180937918,True
+pub_mix,+ Companies: Levels (3),HuberRidge,temporal_2020_to_2021,876,1.0,1.35,2.176554082204657,2.170825255054185,True
+pub_mix,+ Companies: Levels (3),RandomForest,temporal_2020_to_2021,876,0.1,1.35,2.3057815718407877,2.260589693221243,True
+pub_mix,+ Companies: Levels (3),TiDE,temporal_2020_to_2021,876,0.1,1.35,2.2018319207099424,2.1937731027206726,True
+pub_mix,+ Companies: Levels (3),TabPFN_v2,temporal_2020_to_2021,876,3.0,1.35,2.2452997251862685,2.2335029320041735,True
+pub_mix,+ Companies: All (4),HuberRidge,5fold_cross_topic_2021,292,1000.0,1.75,1.719937549306208,1.7152398849720276,True
+pub_mix,+ Companies: All (4),RandomForest,5fold_cross_topic_2021,292,300.0,1.35,1.788672630333537,1.7841772327573266,True
+pub_mix,+ Companies: All (4),TiDE,5fold_cross_topic_2021,292,300.0,1.75,1.7170554821192299,1.7091514174244438,True
+pub_mix,+ Companies: All (4),TabPFN_v2,5fold_cross_topic_2021,292,3000.0,1.75,1.6951314160605944,1.6931292696357843,True
+pub_growth3,+ Companies: Levels (3),HuberRidge,temporal_2020_to_2021,876,0.1,1.35,2.1658291638411185,2.15767558339133,True
+pub_growth3,+ Companies: Levels (3),RandomForest,temporal_2020_to_2021,876,0.1,1.35,2.237859005368956,2.1982311190293684,True
+pub_growth3,+ Companies: Levels (3),TiDE,temporal_2020_to_2021,876,3.0,1.35,2.1545715243161085,2.14164809004774,True
+pub_growth3,+ Companies: Levels (3),TabPFN_v2,temporal_2020_to_2021,876,0.3,1.35,2.1486461810224635,2.1360550851535676,True
+pub_growth3,+ Companies: All (4),HuberRidge,5fold_cross_topic_2021,292,100.0,1.35,1.6948964328230975,1.674545609231906,True
+pub_growth3,+ Companies: All (4),RandomForest,5fold_cross_topic_2021,292,300.0,1.35,1.7671756489906245,1.7598583831749905,True
+pub_growth3,+ Companies: All (4),TiDE,5fold_cross_topic_2021,292,300.0,1.75,1.6830555494059065,1.6653710556733339,True
+pub_growth3,+ Companies: All (4),TabPFN_v2,5fold_cross_topic_2021,292,1000.0,1.35,1.7181778006838322,1.7127495844333742,True
