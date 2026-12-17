@@ -6,7 +6,10 @@ Usage (from the repository root):
     python run.py --full     full rerun: move the committed results/ to results_reference/,
                              execute the baseline and Level 1-3 notebooks from scratch, the
                              sensitivity scripts and the figures, then compare the new numbers
-                             with the reference. Several hours; a CUDA GPU is used if available.
+                             with the reference. About 3 hours on one A100 GPU.
+    python run.py --full --resume
+                             continue an interrupted full run: keep the new results/ (Level 2/3
+                             reuse the outputs that already exist) and compare at the end.
 
 Executed copies of the notebooks are written to runs/ (git-ignored), so the committed notebooks
 are never modified. Step runtimes are saved to runs/timings.csv.
@@ -99,14 +102,20 @@ def main() -> None:
     """Run the quick check or the full rerun."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--full", action="store_true", help="recompute all results from data/")
+    parser.add_argument("--resume", action="store_true",
+                        help="with --full: continue an interrupted run instead of starting over")
     args = parser.parse_args()
     RUNS.mkdir(exist_ok=True)
     timings: list[tuple[str, float]] = []
 
     if args.full:
-        if REFERENCE.exists():
-            sys.exit(f"{REFERENCE.name}/ already exists: remove it or restore it to results/ first.")
-        if RESULTS.exists():
+        if args.resume:
+            if not REFERENCE.exists():
+                sys.exit(f"--resume needs {REFERENCE.name}/ from an earlier --full run.")
+            print(f"Resuming: keeping results/, reference in {REFERENCE.name}/.")
+        elif REFERENCE.exists():
+            sys.exit(f"{REFERENCE.name}/ already exists: use --resume, or restore it to results/ first.")
+        elif RESULTS.exists():
             shutil.move(RESULTS, REFERENCE)
             print(f"Moved the committed results/ to {REFERENCE.name}/ for comparison.")
         for nb in NOTEBOOKS:
