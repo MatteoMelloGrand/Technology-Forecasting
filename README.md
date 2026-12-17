@@ -56,12 +56,32 @@ reproduce the results, and needs access that graders do not have:
   hosting lab). Copy `.env.example` to `.env`, set `TMM_DB_URL`, put the password in `~/.pgpass`.
 - **OpenAlex API** and **SHAB API** (public; several days of requests for 8.95M records).
 - **A GPU with ~40 GB** for Qwen3-32B / Qwen3-14B via vLLM (keyword and company classification).
+- `.cache/` (git-ignored) holds downloaded model weights (TabPFN v2, Hugging Face).
 
-Large intermediate files go to `big_data/` (git-ignored, several GB, e.g.
-`big_data/publications_final_2000_2025.parquet`); private company extracts go to
-`big_data/companies/` (or the folder in `TMM_PRIVATE_DATA`). Every query/API answer is cached on
-first run, so "Restart & Run All" reuses the same snapshot (TMM queried Nov–Dec 2026, OpenAlex
-lookups Dec 2026).
+Every query/API answer is cached on first run, so "Restart & Run All" reuses the same snapshot
+(TMM queried Nov–Dec 2026, OpenAlex lookups Dec 2026).
+
+### What is not in the repository, and why
+
+The folder `big_data/` is git-ignored. Nothing in it is needed for the forecasting experiments
+(Section 1): their inputs are all in `data/`.
+
+- **OpenAlex answers** (`big_data/OpenAlex_fetching/`, `big_data/openalex_responses.parquet`)
+  and the **cleaned publication list** built from them
+  (`big_data/publications_final_2000_2025.parquet`, 166 MB, above GitHub's 100 MB limit).
+  They hold the OpenAlex API answers for all 8,954,060 TMM CS publications (expansion flag,
+  merges/deletions, type, dates). They can be rebuilt with
+  `notebooks/building target feature/build_publications_final.ipynb`:
+  set `FETCH = True` and `OPENALEX_API_KEY` in `.env` (free key from https://openalex.org).
+  The fetch is resumable in chunks of 10,000 IDs (`big_data/openalex_cache/`) and takes several
+  days under the free daily limit. OpenAlex changes over time, so a new fetch can differ
+  slightly from ours (December 2026). The files derived from them are committed:
+  `data/target/` (A4) and `data/publication/` (A5).
+- **Company extracts** (`big_data/companies/`, or the folder in `TMM_PRIVATE_DATA`): raw TMM
+  and SHAB records with company names and purpose texts, and the raw language-model answers.
+  They are kept private on purpose, because TMM is not a public database. `data/companies/`
+  contains everything Levels 1–3 need: per-company topic ratings and the 150 validation labels
+  (without names or purposes), yearly counts per topic, and the company features.
 
 | Order | Notebook | Output (committed) | Report |
 |---|---|---|---|
@@ -97,9 +117,6 @@ notebooks/           pipeline notebooks (see tables above)
 scripts/             report figures and sensitivity analyses (steps 5–7)
 keyword_filtering.ipynb   step A2
 ```
-
-<!-- TODO: decide on companies_preprocessing.ipynb and notebooks/baselines.ipynb (earlier
-     count-based / Crunchbase versions, superseded) — delete or move to archive/. -->
 
 ---
 
