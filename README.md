@@ -120,7 +120,7 @@ The folder `big_data/` is git-ignored. Nothing in it is needed for the forecasti
 | Order | Notebook | Output (committed) | Report |
 |---|---|---|---|
 | A1 | `notebooks/building target feature/build_cs_raw.ipynb` | `data/topics/topic_taxonomy.parquet`, `data/cs_raw/{2000..2025}.parquet` | §II |
-| A2 | `keyword_filtering.ipynb` (run from the repo root; human labels for the evaluation in `eval_binary_blind.csv`) | `data/keywords/cs_keywords_filtered.parquet` (1,600 topic–keyword pairs, 292 topics) | §II, App. E |
+| A2 | `keyword_filtering.ipynb` (run from the repo root; inputs and outputs in `data/keywords/`: Qwen labels for all pairs in `cs_keywords_labeled.parquet`, human labels in `eval_binary_blind.csv`, so the evaluation and final export run without database or GPU) | `data/keywords/cs_keywords_filtered.parquet` (1,600 topic–keyword pairs, 292 topics) | §II, App. E |
 | A3 | `notebooks/building target feature/build_publications_final.ipynb` | `big_data/publications_final_2000_2025.parquet` (OpenAlex cleaning; `FETCH=False` rebuilds from cached responses) | §II-A, App. A |
 | A4 | `notebooks/building target feature/target_topic_shares_field.ipynb` | `data/target/topic_share_field_2000_2025.parquet` (**forecasting target**) | Eq. (1) |
 | A5 | `notebooks/publications/publication_features.ipynb` | `data/publication/features_from_publications_m{0,30,100}.parquet` | §II-B, App. D |
@@ -137,7 +137,7 @@ The folder `big_data/` is git-ignored. Nothing in it is needed for the forecasti
 data/
   cs_raw/            TMM CS publications per year, 2000–2025 (A1)
   topics/            OpenAlex topic taxonomy (A1)
-  keywords/          filtered topic–keyword pairs (A2)
+  keywords/          topic–keyword pairs: LLM-labeled, human evaluation labels, filtered (A2)
   target/            topic shares 2000–2025, 292 topics — the forecasting target (A4)
   publication/       Level-2 publication features for m = 0, 30 (used), 100 (A5)
   companies/         Level-3 company ratings, counts, features, 150 human validation labels (B2–B3)
