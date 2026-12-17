@@ -39,6 +39,13 @@ Run the notebooks below from the repository root (`jupyter lab`), top to bottom,
 Steps 2–4 depend on step 1, and step 5 on steps 2–4. Use `--skip-tide` in step 5 to skip
 retraining the TiDE convergence curves.
 
+**Saved outputs.** All outputs of steps 1–7 are committed in `results/` (11 MB): predictions and
+per-topic metrics of every model (`*_predictions.parquet`, `*_per_topic_metrics.parquet`),
+summary tables (`*_summary*.csv`), the sensitivity sweeps (`results/ml_share/diagnostics/`) and
+the figures. To check the report numbers without retraining, read these files or run step 5
+directly. The Level-2 and Level-3 notebooks reuse saved outputs when they exist (delete the
+folder in `results/` to recompute); the baseline and Level-1 notebooks always recompute.
+
 **Hardware / runtime.** CPU is enough; TiDE and TabPFN v2 use a CUDA GPU automatically if present.
 <!-- TODO: fill in measured runtimes and RAM per step -->
 
@@ -86,7 +93,7 @@ The folder `big_data/` is git-ignored. Nothing in it is needed for the forecasti
 | Order | Notebook | Output (committed) | Report |
 |---|---|---|---|
 | A1 | `notebooks/building target feature/build_cs_raw.ipynb` | `data/topics/topic_taxonomy.parquet`, `data/cs_raw/{2000..2025}.parquet` | §II |
-| A2 | `keyword_filtering.ipynb` | `data/keywords/cs_keywords_filtered.parquet` (1,600 topic–keyword pairs, 292 topics) | §II, App. E |
+| A2 | `keyword_filtering.ipynb` (run from the repo root; human labels for the evaluation in `eval_binary_blind.csv`) | `data/keywords/cs_keywords_filtered.parquet` (1,600 topic–keyword pairs, 292 topics) | §II, App. E |
 | A3 | `notebooks/building target feature/build_publications_final.ipynb` | `big_data/publications_final_2000_2025.parquet` (OpenAlex cleaning; `FETCH=False` rebuilds from cached responses) | §II-A, App. A |
 | A4 | `notebooks/building target feature/target_topic_shares_field.ipynb` | `data/target/topic_share_field_2000_2025.parquet` (**forecasting target**) | Eq. (1) |
 | A5 | `notebooks/publications/publication_features.ipynb` | `data/publication/features_from_publications_m{0,30,100}.parquet` | §II-B, App. D |
