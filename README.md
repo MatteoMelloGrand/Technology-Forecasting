@@ -89,7 +89,8 @@ reproduce the results, and needs access that graders do not have:
 - **TMM warehouse** (PostgreSQL, read-only, via the Cyber-Defence Campus VPN; credentials from the
   hosting lab). Copy `.env.example` to `.env`, set `TMM_DB_URL`, put the password in `~/.pgpass`.
 - **OpenAlex API** and **SHAB API** (public; several days of requests for 8.95M records).
-- **A GPU with ~40 GB** for Qwen3-32B / Qwen3-14B via vLLM (keyword and company classification).
+- **GPUs for the vLLM classification:** at least 60 GB for Qwen3-32B (keywords; we used an H200)
+  and about 40 GB for Qwen3-14B (companies).
 - `.cache/` (git-ignored) holds downloaded model weights (TabPFN v2, Hugging Face).
 
 Every query/API answer is cached on first run, so "Restart & Run All" reuses the same snapshot
